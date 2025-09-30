@@ -158,8 +158,10 @@ where
 {
 	let mut w_lock = owner_api.wallet_inst.lock();
 	let p = w_lock.lc_provider()?;
-	let m = p.get_mnemonic(None, args.passphrase, wallet_data_dir)?;
-	mwc_wallet_impls::lifecycle::show_recovery_phrase(m);
+	// Never print the recovery phrase: this crate runs inside wallet apps, whose
+	// standard output can end up in system or session logs.
+	let _m = p.get_mnemonic(None, args.passphrase, wallet_data_dir)?;
+	// mwc_wallet_impls::lifecycle::show_recovery_phrase(m);
 	Ok(())
 }
 
