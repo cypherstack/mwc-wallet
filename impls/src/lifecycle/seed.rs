@@ -179,7 +179,9 @@ impl WalletSeed {
 			recovery_phrase,
 			password,
 			true,
-			true,
+			// Never print the recovery phrase here: this runs inside wallet apps, whose
+			// standard output can end up in system or session logs.
+			false,
 			None,
 			test_mode,
 		)
