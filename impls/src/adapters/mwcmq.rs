@@ -1205,6 +1205,23 @@ fn mwcmqs_client_builder(timeout: Duration) -> reqwest::blocking::ClientBuilder 
 		.redirect(reqwest::redirect::Policy::none())
 }
 
+/// Largest response body accepted from the MQS broker.
+const MAX_MQS_RESPONSE_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Reads a broker response into `buf` like `Read::read_to_string`, failing
+/// once it passes `limit` bytes instead of buffering whatever is sent.
+fn read_mqs_body<R: Read>(resp: &mut R, buf: &mut String, limit: u64) -> std::io::Result<usize> {
+	let read = resp.take(limit.saturating_add(1)).read_to_string(buf)?;
+	if read as u64 > limit {
+		buf.clear();
+		return Err(std::io::Error::new(
+			std::io::ErrorKind::InvalidData,
+			format!("mwcmqs response larger than {} bytes", limit),
+		));
+	}
+	Ok(read)
+}
+
 fn build_mwcmqs_client(timeout: Duration) -> Result<reqwest::blocking::Client, reqwest::Error> {
 	mwcmqs_client_builder(timeout).build()
 }
@@ -1888,8 +1905,7 @@ impl MWCMQSBroker {
 		})?;
 		let response_status = response.status();
 		let mut resp_str = "".to_string();
-		response
-			.read_to_string(&mut resp_str)
+		read_mqs_body(&mut response, &mut resp_str, MAX_MQS_RESPONSE_BYTES)
 			.map_err(|e| Error::MqsInvalidRespose(format!("mwcmqs i/o error, {}", e), "".into()))?;
 
 		let last_seen = parse_mqs_sender_response(response_status, &resp_str)?;
@@ -1975,8 +1991,7 @@ impl MWCMQSBroker {
 		})?;
 		let response_status = response.status();
 		let mut resp_str = "".to_string();
-		response
-			.read_to_string(&mut resp_str)
+		read_mqs_body(&mut response, &mut resp_str, MAX_MQS_RESPONSE_BYTES)
 			.map_err(|e| Error::MqsInvalidRespose(format!("mwcmqs i/o error, {}", e), "".into()))?;
 
 		let last_seen = parse_mqs_sender_response(response_status, &resp_str)?;
@@ -2246,7 +2261,7 @@ impl MWCMQSBroker {
 						break 'subscribe;
 					}
 					let mut resp_str = "".to_string();
-					let read_resp = resp.read_to_string(&mut resp_str);
+					let read_resp = read_mqs_body(&mut resp, &mut resp_str, MAX_MQS_RESPONSE_BYTES);
 					if self.stop_requested() {
 						break 'subscribe;
 					}
@@ -2400,7 +2415,7 @@ impl MWCMQSBroker {
 						}
 
 						let mut resp_str = "".to_string();
-						let read_resp = resp.read_to_string(&mut resp_str);
+						let read_resp = read_mqs_body(&mut resp, &mut resp_str, MAX_MQS_RESPONSE_BYTES);
 						if self.stop_requested() {
 							break 'subscribe;
 						}
@@ -2580,6 +2595,23 @@ fn report_mqs_startup(
 mod tests {
 	use super::*;
 	use crate::adapters::types::CloseReason;
+
+	#[test]
+	fn mqs_response_size_limit() {
+		let limit = 1024;
+		let mut buf = String::new();
+		let mut exact = std::io::Cursor::new(vec![b'a'; limit]);
+		assert_eq!(
+			read_mqs_body(&mut exact, &mut buf, limit as u64).unwrap(),
+			limit
+		);
+		assert_eq!(buf.len(), limit);
+
+		let mut buf = String::new();
+		let mut over = std::io::Cursor::new(vec![b'a'; limit + 1]);
+		assert!(read_mqs_body(&mut over, &mut buf, limit as u64).is_err());
+		assert!(buf.is_empty());
+	}
 	use mwc_wallet_util::mwc_crates::secp::Message as SecpMessage;
 	use mwc_wallet_util::mwc_crates::secp::key::SecretKey;
 	use std::io::{ErrorKind, Read as IoRead, Write as IoWrite};
