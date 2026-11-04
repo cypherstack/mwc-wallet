@@ -96,6 +96,7 @@ pub use types::{
 	AcctPathMapping, BlockIdentifier, CbData, Context, HeaderInfo, NodeClient, NodeVersionInfo,
 	OutputData, OutputStatus, ScannedBlockInfo, StoredProofInfo, TxLogEntry, TxLogEntryType,
 	ViewWallet, WalletBackend, WalletInfo, WalletInst, WalletLCProvider, WalletOutputBatch,
+	CONTEXT_STORAGE_VERSION,
 };
 
 pub use api_impl::foreign::{get_receive_account, set_receive_account};
