@@ -365,6 +365,12 @@ where
 		participant_id: usize,
 	) -> Result<(), Error>;
 
+	/// Rewrites stored private contexts written in an older layout so that
+	/// every secret field is masked. Returns how many records were
+	/// rewritten. Rewriting does not erase old bytes from free database
+	/// pages or from copies made earlier.
+	fn upgrade_private_contexts(&mut self) -> Result<usize, Error>;
+
 	/// Write the wallet data to backend file
 	fn commit(&self) -> Result<(), Error>;
 
@@ -704,7 +710,17 @@ pub struct Context {
 	pub calculated_excess: Option<pedersen::Commitment>,
 	/// Slate message that was added from this participant.
 	pub message: Option<String>,
+	/// Layout of the secret fields in the stored record. Records written
+	/// before this field existed read as 0.
+	#[serde(default)]
+	pub storage_version: u8,
 }
+
+/// Current layout of the secret fields in a stored [`Context`].
+///
+/// 0: only `sec_key` and `sec_nonce` are masked.
+/// 1: `initial_sec_key` and `initial_sec_nonce` are masked as well.
+pub const CONTEXT_STORAGE_VERSION: u8 = 1;
 
 impl Context {
 	/// Create a new context, the secret will be generated. It is a normal way of context cretion since
@@ -774,6 +790,7 @@ impl Context {
 			input_commits: vec![],
 			late_lock_args: None,
 			calculated_excess: None,
+			storage_version: CONTEXT_STORAGE_VERSION,
 			message,
 		}
 	}
@@ -804,6 +821,7 @@ impl Context {
 			output_commits: slate.tx_or_err()?.body.outputs_committed(),
 			input_commits: slate.tx_or_err()?.body.inputs_committed(),
 			calculated_excess: None,
+			storage_version: CONTEXT_STORAGE_VERSION,
 			late_lock_args: None,
 			message: None,
 		})
