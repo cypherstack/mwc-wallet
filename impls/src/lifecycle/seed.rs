@@ -226,7 +226,9 @@ impl WalletSeed {
 		})
 	}
 
-	pub fn backup_seed(data_file_dir: &str) -> Result<String, Error> {
+	/// Copy the seed file to the first free `wallet.seed.bak[.N]` name and
+	/// sync the copy, leaving the seed file itself in place.
+	pub fn copy_seed_backup(data_file_dir: &str) -> Result<String, Error> {
 		let seed_file_name = &format!("{}{}{}", data_file_dir, MAIN_SEPARATOR, SEED_FILE,);
 		let seed_file = Zeroizing::new(fs::read(seed_file_name).map_err(|e| {
 			Error::IO(format!(
@@ -241,8 +243,8 @@ impl WalletSeed {
 				Some(i) => format!("{}{}{}.bak.{}", data_file_dir, MAIN_SEPARATOR, SEED_FILE, i),
 			};
 
-			// Atomically reserve a new owner-only backup name, then synchronize the
-			// complete backup before the original is removed below.
+			// Atomically reserve a new owner-only backup name and synchronize the
+			// complete backup.
 			match mwc_util::file::write_new_owner_only_file(&candidate, seed_file.as_slice()) {
 				Ok(()) => break candidate,
 				Err(e) if e.kind() == ErrorKind::AlreadyExists => {
@@ -264,6 +266,13 @@ impl WalletSeed {
 				}
 			}
 		};
+		warn!("{} copied to {}", seed_file_name, backup_seed_file_name);
+		Ok(backup_seed_file_name)
+	}
+
+	pub fn backup_seed(data_file_dir: &str) -> Result<String, Error> {
+		let seed_file_name = &format!("{}{}{}", data_file_dir, MAIN_SEPARATOR, SEED_FILE,);
+		let backup_seed_file_name = WalletSeed::copy_seed_backup(data_file_dir)?;
 
 		// The backup is already durable. Remove the original and synchronize its
 		// parent so a successful return also makes that removal durable.
@@ -300,23 +309,38 @@ impl WalletSeed {
 			}
 		})?;
 
-		// Accepted risk: recovery is an explicit request to overwrite the current
-		// seed. Move the old seed aside first and do not roll it back if validating,
-		// encrypting, or writing the replacement later fails. The active wallet.seed
-		// may therefore be absent after an error. Loss of access to the old seed is
-		// accepted as part of that explicit replacement request; retaining or
-		// restoring the backup is the user's responsibility.
-		if WalletSeed::seed_file_exists(data_file_dir)? {
-			debug!("seed file exists");
-			WalletSeed::backup_seed(data_file_dir)?;
-		}
-
+		// Build the new seed file before touching the old one. An existing seed
+		// is copied to a backup and then replaced atomically, so a bad phrase or
+		// a failed write leaves wallet.seed as it was.
 		let seed_file_path = data_file_dir_path.join(SEED_FILE);
 		let seed = WalletSeed::from_mnemonic(word_list)?;
 		let enc_seed = EncryptedWalletSeed::from_seed(&seed, password)?;
-		write_new_seed_file(&seed_file_path, &enc_seed)?;
+		if WalletSeed::seed_file_exists(data_file_dir)? {
+			debug!("seed file exists");
+			WalletSeed::copy_seed_backup(data_file_dir)?;
+			replace_seed_file(&seed_file_path, &enc_seed)?;
+		} else {
+			write_new_seed_file(&seed_file_path, &enc_seed)?;
+		}
 		warn!("Seed created from word list");
 		Ok(())
+	}
+
+	/// Re-encrypt `seed` under `password` and replace the seed file of
+	/// `data_file_dir` with it atomically. The new file is checked against
+	/// `seed` before it is written, and a failure leaves the old file in place.
+	pub fn replace_file_password(
+		data_file_dir: &str,
+		seed: &WalletSeed,
+		password: mwc_util::ZeroingString,
+	) -> Result<(), Error> {
+		let enc_seed = EncryptedWalletSeed::from_seed(seed, password.clone())?;
+		if enc_seed.decrypt(&password)? != *seed {
+			return Err(Error::Encryption(
+				"Re-encrypted wallet seed does not match the original".to_owned(),
+			));
+		}
+		replace_seed_file(&Path::new(data_file_dir).join(SEED_FILE), &enc_seed)
 	}
 
 	// mwc-wallet interface
@@ -927,6 +951,99 @@ mod tests {
 		assert!(!seed_file.exists());
 		assert_eq!(fs::read(first_backup).unwrap(), b"older encrypted seed");
 		assert_eq!(fs::read(second_backup).unwrap(), b"current encrypted seed");
+	}
+
+	#[test]
+	fn copy_seed_backup_keeps_the_seed_file() {
+		let temp_dir = mwc_wallet_util::mwc_crates::tempfile::TempDir::new().unwrap();
+		let data_file_dir = temp_dir.path().to_str().unwrap();
+		let seed_file = temp_dir.path().join(SEED_FILE);
+		mwc_util::file::write_new_owner_only_file(&seed_file, b"current encrypted seed").unwrap();
+
+		let backup_name = WalletSeed::copy_seed_backup(data_file_dir).unwrap();
+
+		assert_eq!(
+			Path::new(&backup_name),
+			temp_dir.path().join(format!("{}.bak", SEED_FILE))
+		);
+		assert_eq!(fs::read(&seed_file).unwrap(), b"current encrypted seed");
+		assert_eq!(fs::read(&backup_name).unwrap(), b"current encrypted seed");
+	}
+
+	#[test]
+	fn replace_file_password_rewrites_the_seed_in_place() {
+		let temp_dir = mwc_wallet_util::mwc_crates::tempfile::TempDir::new().unwrap();
+		let wallet_dir = temp_dir.path().join("wallet");
+		mwc_util::file::ensure_owner_only_dir_all(&wallet_dir).unwrap();
+		let data_file_dir = wallet_dir.to_str().unwrap();
+		let seed = WalletSeed::from_bytes(&[0x24; 32]);
+		let enc_seed = EncryptedWalletSeed::from_seed(&seed, ZeroingString::from("old")).unwrap();
+		write_new_seed_file(&wallet_dir.as_path().join(SEED_FILE), &enc_seed).unwrap();
+
+		WalletSeed::replace_file_password(data_file_dir, &seed, ZeroingString::from("new"))
+			.unwrap();
+
+		assert!(WalletSeed::from_file(data_file_dir, ZeroingString::from("old")).is_err());
+		assert!(
+			WalletSeed::from_file(data_file_dir, ZeroingString::from("new")).unwrap() == seed
+		);
+		// Nothing is left beside the seed file.
+		let names: Vec<_> = fs::read_dir(wallet_dir.as_path())
+			.unwrap()
+			.map(|e| e.unwrap().file_name())
+			.collect();
+		assert_eq!(names, vec![std::ffi::OsString::from(SEED_FILE)]);
+	}
+
+	#[test]
+	fn recover_from_phrase_keeps_the_old_seed_when_the_phrase_is_bad() {
+		let temp_dir = mwc_wallet_util::mwc_crates::tempfile::TempDir::new().unwrap();
+		let wallet_dir = temp_dir.path().join("wallet");
+		mwc_util::file::ensure_owner_only_dir_all(&wallet_dir).unwrap();
+		let data_file_dir = wallet_dir.to_str().unwrap();
+		let seed = WalletSeed::from_bytes(&[0x25; 32]);
+		let enc_seed = EncryptedWalletSeed::from_seed(&seed, ZeroingString::from("pass")).unwrap();
+		write_new_seed_file(&wallet_dir.as_path().join(SEED_FILE), &enc_seed).unwrap();
+
+		assert!(
+			WalletSeed::recover_from_phrase(
+				data_file_dir,
+				ZeroingString::from("not a recovery phrase"),
+				ZeroingString::from("pass"),
+			)
+			.is_err()
+		);
+		assert!(
+			WalletSeed::from_file(data_file_dir, ZeroingString::from("pass")).unwrap() == seed
+		);
+	}
+
+	#[test]
+	fn recover_from_phrase_replaces_the_seed_and_keeps_a_backup() {
+		let temp_dir = mwc_wallet_util::mwc_crates::tempfile::TempDir::new().unwrap();
+		let wallet_dir = temp_dir.path().join("wallet");
+		mwc_util::file::ensure_owner_only_dir_all(&wallet_dir).unwrap();
+		let data_file_dir = wallet_dir.to_str().unwrap();
+		let old_seed = WalletSeed::from_bytes(&[0x26; 32]);
+		let enc_seed =
+			EncryptedWalletSeed::from_seed(&old_seed, ZeroingString::from("old")).unwrap();
+		write_new_seed_file(&wallet_dir.as_path().join(SEED_FILE), &enc_seed).unwrap();
+		let new_seed = WalletSeed::from_bytes(&[0x27; 32]);
+
+		WalletSeed::recover_from_phrase(
+			data_file_dir,
+			new_seed.to_mnemonic().unwrap(),
+			ZeroingString::from("new"),
+		)
+		.unwrap();
+
+		assert!(
+			WalletSeed::from_file(data_file_dir, ZeroingString::from("new")).unwrap() == new_seed
+		);
+		let backup = wallet_dir.as_path().join(format!("{}.bak", SEED_FILE));
+		let backup: EncryptedWalletSeed =
+			serde_json::from_slice(&fs::read(backup).unwrap()).unwrap();
+		assert!(backup.decrypt("old").unwrap() == old_seed);
 	}
 
 	#[test]
