@@ -1199,9 +1199,14 @@ fn mwcmqs_client_builder(timeout: Duration) -> reqwest::blocking::ClientBuilder 
 	// bodies. Never let a broker redirect them to another origin or downgrade
 	// them to plaintext HTTP. Returning a 3xx response is safe: every caller
 	// below already treats non-success statuses as protocol errors.
+	//
+	// The wallet app routes traffic through its own Tor instance where it wants
+	// one, so a proxy picked up from the system or the environment would only
+	// send these requests somewhere the app did not choose.
 	reqwest::blocking::Client::builder()
 		.timeout(timeout)
 		.https_only(true)
+		.no_proxy()
 		.redirect(reqwest::redirect::Policy::none())
 }
 
