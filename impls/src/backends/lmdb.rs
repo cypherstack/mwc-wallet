@@ -90,6 +90,10 @@ const DERIV_PREFIX: u8 = b'd';
 // one-time migration re-encrypts those records in place; the database marker
 // records which mask derivation applies to this prefix.
 const PRIVATE_TX_CONTEXT_PREFIX: u8 = b'P';
+// Prefix used by 5.3 wallets, which masked only sec_key and sec_nonce, with
+// the unkeyed blind/nonce masks of legacy_private_ctx_xor_keys. Opening a
+// wallet moves these records to PRIVATE_TX_CONTEXT_PREFIX.
+const LEGACY_53_PRIVATE_TX_CONTEXT_PREFIX: u8 = b'p';
 const PRIVATE_CTX_MASK_KDF_DOMAIN: &[u8] = b"mwc-wallet/private-context-mask/v2";
 #[cfg(feature = "swaps")]
 const ETHEREUM_WALLET_MASK_KDF_DOMAIN: &[u8] = b"mwc-wallet/ethereum-wallet-mask/v1";
@@ -1705,6 +1709,74 @@ where
 		Ok(())
 	}
 
+	fn migrate_53_private_contexts(&mut self, secp: &Secp256k1) -> Result<usize, Error> {
+		let contexts = self.keyed_iter_impl::<Context>(LEGACY_53_PRIVATE_TX_CONTEXT_PREFIX)?;
+		if contexts.is_empty() {
+			return Ok(0);
+		}
+
+		let keychain = self
+			.keychain
+			.as_ref()
+			.ok_or(Error::Backend("keychain is not set".into()))?;
+		let mut moves = Vec::with_capacity(contexts.len());
+
+		for (old_key, mut context) in contexts {
+			let (slate_id, participant_id) =
+				private_context_key_parts(&old_key, LEGACY_53_PRIVATE_TX_CONTEXT_PREFIX)?;
+			let context_participant_id = u64::try_from(context.participant_id).map_err(|e| {
+				Error::DataOverflow(format!(
+					"Batch::migrate_53_private_contexts, stored participant id does not fit u64, participant_id={} error={}",
+					context.participant_id, e
+				))
+			})?;
+			if context_participant_id != participant_id {
+				return Err(Error::Backend(format!(
+					"Private context participant id does not match its database key, context_participant_id={} key_participant_id={}",
+					context_participant_id, participant_id
+				)));
+			}
+			let new_key = to_key_u64(PRIVATE_TX_CONTEXT_PREFIX, slate_id, participant_id)?;
+
+			// 5.3 masked only sec_key and sec_nonce, with the first two legacy
+			// masks; initial_sec_key and initial_sec_nonce are in the clear.
+			// Derive every mask first, then unmask those two fields and mask all
+			// four with the current participant-bound masks.
+			let legacy_xor_keys = legacy_private_ctx_xor_keys(secp, keychain, slate_id)?;
+			let current_xor_keys = private_ctx_xor_keys(secp, keychain, slate_id, participant_id)?;
+			for (secret, mask) in [
+				(&mut context.sec_key.0, &legacy_xor_keys[0]),
+				(&mut context.sec_nonce.0, &legacy_xor_keys[1]),
+			] {
+				for (secret_byte, mask_byte) in secret.iter_mut().zip(mask.iter()) {
+					*secret_byte ^= *mask_byte;
+				}
+			}
+			xor_private_context_secret_fields(&mut context, &current_xor_keys);
+			// context_version stays 0: nothing proves the 5.3 nonce was never
+			// used to sign, so 7.x will not sign with this context again. The
+			// record still backs cancel and the other context lookups.
+			moves.push((old_key, new_key, context));
+		}
+
+		let db = self.db.borrow();
+		let db = db
+			.as_ref()
+			.ok_or(Error::Backend("db is not initialized".into()))?;
+		let mut moved = 0;
+		for (old_key, new_key, context) in moves {
+			let existing: Option<Context> = db.get_ser(&new_key)?;
+			if existing.is_none() {
+				db.put_ser(&new_key, &context)?;
+				moved += 1;
+			}
+			// A current record for the same slate and participant wins; the old
+			// one carries secrets in the clear and is removed either way.
+			db.delete(&old_key)?;
+		}
+		Ok(moved)
+	}
+
 	fn sanitize_private_contexts(&mut self) -> Result<(), Error> {
 		self.rewrite_private_contexts()
 	}
@@ -2043,6 +2115,7 @@ mod tests {
 	use mwc_wallet_libwallet::{OutputStatus, StoredTxLocator, TxLogEntryType};
 	use mwc_wallet_util::mwc_core::global;
 	use mwc_wallet_util::mwc_crates::secp::ContextFlag;
+	use mwc_wallet_util::mwc_crates::serde_json;
 	use mwc_wallet_util::mwc_crates::uuid::Uuid;
 	use std::path::{Path, PathBuf};
 
@@ -3028,6 +3101,181 @@ mod tests {
 		assert_eq!(migrated_context.parent_key_id, canonical_parent);
 		assert_eq!(migrated_context.output_ids[0].0, canonical_key);
 		assert_eq!(migrated_context.get_private_keys(), expected_private_keys);
+		Ok(())
+	}
+
+	#[test]
+	fn moves_53_private_contexts_to_the_current_prefix() -> Result<(), Error> {
+		let directory = TestWalletDir::new()?;
+		let mut wallet = test_wallet(&directory)?;
+		let secp = Secp256k1::with_caps(ContextFlag::Commit)?;
+		let keychain = ExtKeychain::from_seed(&secp, &[9u8; 32], false)?;
+		wallet.set_keychain(
+			&secp,
+			Box::new(keychain),
+			false,
+			#[cfg(feature = "test-support")]
+			false,
+		)?;
+
+		let parent = ExtKeychain::derive_key_id(2, 0, 0, 0, 0)?;
+		let slate_id = Uuid::new_v4();
+		let fresh = Context::new(
+			&secp,
+			&parent,
+			#[cfg(feature = "test-support")]
+			false,
+			#[cfg(feature = "test-support")]
+			true,
+			0,
+			50,
+			1,
+			None,
+			0,
+			0,
+			None,
+			true,
+		)?;
+		// A 5.3 record has none of the fields added since, so it reads with
+		// context_version 0.
+		let mut value = serde_json::to_value(&fresh)
+			.map_err(|e| Error::GenericError(format!("Unable to serialize context, {}", e)))?;
+		for field in [
+			"output_build_heights",
+			"payment_proof_recipient_address",
+			"lock_height",
+			"kernel_features",
+			"ttl_cutoff_height",
+			"compact_slate",
+			"aggsig_challenge",
+			"context_version",
+		] {
+			value
+				.as_object_mut()
+				.ok_or_else(|| Error::GenericError("Context is not a JSON object".to_owned()))?
+				.remove(field);
+		}
+		let original: Context = serde_json::from_value(value)
+			.map_err(|e| Error::GenericError(format!("Unable to read a 5.3 context, {}", e)))?;
+
+		// Mask it the way 5.3 did: sec_key and sec_nonce only.
+		let keychain = wallet.keychain(&secp, None)?;
+		let legacy_xor_keys = legacy_private_ctx_xor_keys(&secp, &keychain, slate_id.as_bytes())?;
+		let mut stored_53 = original.clone();
+		for (secret, mask) in [
+			(&mut stored_53.sec_key.0, &legacy_xor_keys[0]),
+			(&mut stored_53.sec_nonce.0, &legacy_xor_keys[1]),
+		] {
+			for (secret_byte, mask_byte) in secret.iter_mut().zip(mask.iter()) {
+				*secret_byte ^= *mask_byte;
+			}
+		}
+		assert_eq!(stored_53.initial_sec_key.0, original.initial_sec_key.0);
+
+		let old_key = to_key_u64(LEGACY_53_PRIVATE_TX_CONTEXT_PREFIX, slate_id.as_bytes(), 0)?;
+		let new_key = to_key_u64(PRIVATE_TX_CONTEXT_PREFIX, slate_id.as_bytes(), 0)?;
+		{
+			let batch = wallet.db.batch_write()?;
+			batch.put_ser(&old_key, &stored_53)?;
+			batch.commit()?;
+		}
+		assert!(
+			wallet.get_private_context(&secp, None, slate_id.as_bytes(), 0).is_err(),
+			"7.x does not read the 5.3 prefix"
+		);
+
+		{
+			let mut batch = wallet.batch(&secp, None)?;
+			assert_eq!(batch.migrate_53_private_contexts(&secp)?, 1);
+			batch.commit()?;
+		}
+
+		let old: Option<Context> = wallet.db.get_ser(&old_key)?;
+		assert!(old.is_none(), "the 5.3 record must be deleted");
+		let stored: Context = wallet
+			.db
+			.get_ser(&new_key)?
+			.ok_or(Error::Backend("moved context is missing".into()))?;
+		assert_ne!(stored.initial_sec_key.0, original.initial_sec_key.0);
+		assert_ne!(stored.initial_sec_nonce.0, original.initial_sec_nonce.0);
+
+		let restored = wallet.get_private_context(&secp, None, slate_id.as_bytes(), 0)?;
+		assert_eq!(restored.sec_key.0, original.sec_key.0);
+		assert_eq!(restored.sec_nonce.0, original.sec_nonce.0);
+		assert_eq!(restored.initial_sec_key.0, original.initial_sec_key.0);
+		assert_eq!(restored.initial_sec_nonce.0, original.initial_sec_nonce.0);
+		assert_eq!(restored.amount, original.amount);
+		let restored_value = serde_json::to_value(&restored)
+			.map_err(|e| Error::GenericError(format!("Unable to serialize context, {}", e)))?;
+		assert_eq!(restored_value["context_version"], 0);
+
+		// Nothing is left to move on the next open.
+		{
+			let mut batch = wallet.batch(&secp, None)?;
+			assert_eq!(batch.migrate_53_private_contexts(&secp)?, 0);
+			batch.commit()?;
+		}
+		Ok(())
+	}
+
+	#[test]
+	fn a_current_context_wins_over_a_53_record_for_the_same_slate() -> Result<(), Error> {
+		let directory = TestWalletDir::new()?;
+		let mut wallet = test_wallet(&directory)?;
+		let secp = Secp256k1::with_caps(ContextFlag::Commit)?;
+		let keychain = ExtKeychain::from_seed(&secp, &[10u8; 32], false)?;
+		wallet.set_keychain(
+			&secp,
+			Box::new(keychain),
+			false,
+			#[cfg(feature = "test-support")]
+			false,
+		)?;
+
+		let parent = ExtKeychain::derive_key_id(2, 0, 0, 0, 0)?;
+		let slate_id = Uuid::new_v4();
+		let new_context = |amount| {
+			Context::new(
+				&secp,
+				&parent,
+				#[cfg(feature = "test-support")]
+				false,
+				#[cfg(feature = "test-support")]
+				true,
+				0,
+				amount,
+				1,
+				None,
+				0,
+				0,
+				None,
+				true,
+			)
+		};
+		let current = new_context(70)?;
+		let older = new_context(50)?;
+		{
+			let mut batch = wallet.batch(&secp, None)?;
+			batch.save_private_context(&secp, slate_id.as_bytes(), 0, &current)?;
+			batch.commit()?;
+		}
+		let old_key = to_key_u64(LEGACY_53_PRIVATE_TX_CONTEXT_PREFIX, slate_id.as_bytes(), 0)?;
+		{
+			let batch = wallet.db.batch_write()?;
+			batch.put_ser(&old_key, &older)?;
+			batch.commit()?;
+		}
+
+		{
+			let mut batch = wallet.batch(&secp, None)?;
+			assert_eq!(batch.migrate_53_private_contexts(&secp)?, 0);
+			batch.commit()?;
+		}
+		let old: Option<Context> = wallet.db.get_ser(&old_key)?;
+		assert!(old.is_none());
+		let restored = wallet.get_private_context(&secp, None, slate_id.as_bytes(), 0)?;
+		assert_eq!(restored.amount, 70);
+		assert_eq!(restored.sec_key.0, current.sec_key.0);
 		Ok(())
 	}
 

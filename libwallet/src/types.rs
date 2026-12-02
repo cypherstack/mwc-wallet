@@ -417,6 +417,12 @@ where
 	/// marker is absent because this transformation is not idempotent.
 	fn migrate_private_context_xor_keys(&mut self, secp: &Secp256k1) -> Result<(), Error>;
 
+	/// Move private transaction contexts stored by 5.3 wallets (prefix b'p',
+	/// with initial_sec_key and initial_sec_nonce unmasked) to the current
+	/// prefix and masks, deleting the old records. Returns how many records
+	/// were moved. Safe to call on every open: moved records are gone.
+	fn migrate_53_private_contexts(&mut self, secp: &Secp256k1) -> Result<usize, Error>;
+
 	/// Rewrite private transaction contexts using the current minimal schema.
 	/// This removes transport-only fields that older versions embedded in
 	/// late-lock contexts.

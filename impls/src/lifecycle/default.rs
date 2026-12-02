@@ -388,6 +388,28 @@ where
 		}
 
 		{
+			// 5.3 wallets stored private contexts under b'p' with two of the
+			// four secret fields in the clear, and 7.x never reads that prefix.
+			// Move them to b'P' before the cleanup below so it sees them too.
+			// The old records are deleted in the same commit, so this needs no
+			// marker and an interrupted run is simply repeated.
+			// A record that cannot be moved must not stop the wallet from
+			// opening; nothing is committed then and the next open tries again.
+			let moved = wallet.batch(secp, mask.as_ref()).and_then(|mut batch| {
+				let moved = batch.migrate_53_private_contexts(secp)?;
+				if moved > 0 {
+					batch.commit()?;
+				}
+				Ok(moved)
+			});
+			match moved {
+				Ok(0) => {}
+				Ok(n) => info!("Moved {} transaction contexts stored by MWC 5.3", n),
+				Err(e) => warn!("Could not move transaction contexts stored by MWC 5.3: {}", e),
+			}
+		}
+
+		{
 			// One-time, best-effort cleanup of historical durable contexts. Current
 			// interactive flows, including self-send, keep signing contexts in a
 			// `TxSession`, clear them during finalization before posting, and persist
