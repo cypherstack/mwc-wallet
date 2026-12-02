@@ -810,9 +810,7 @@ where
 	K: Keychain + 'a,
 {
 	let current_height = wallet.last_confirmed_height()?;
-	if mwc_wallet_util::mwc_util::is_console_output_enabled() {
-		println!("updater: the current_height is {}", current_height);
-	}
+	debug!("updater: the current_height is {}", current_height);
 	let outputs = wallet
 		.iter()?
 		.filter(|out| out.root_key_id == *parent_key_id);
