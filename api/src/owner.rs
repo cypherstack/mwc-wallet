@@ -17,6 +17,7 @@
 
 use chrono::prelude::*;
 use ed25519_dalek::PublicKey as DalekPublicKey;
+use std::cell::RefCell;
 use uuid::Uuid;
 
 use crate::config::{MQSConfig, TorConfig, WalletConfig};
@@ -33,17 +34,25 @@ use crate::libwallet::proof::tx_proof::TxProof;
 use crate::libwallet::swap::fsm::state::{StateEtaInfo, StateId, StateProcessRespond};
 use crate::libwallet::swap::types::{Action, Currency, SwapTransactionsConfirmations};
 use crate::libwallet::swap::{message::Message, swap::Swap, swap::SwapJournalRecord};
+#[cfg(feature = "grin_proof")]
+use crate::libwallet::PaymentProof;
 use crate::libwallet::{
 	AcctPathMapping, BuiltOutput, Error, InitTxArgs, IssueInvoiceTxArgs, NodeClient,
-	NodeHeightResult, OutputCommitMapping, PaymentProof, Slate, SlatePurpose, SlateVersion,
-	SwapStartArgs, TxLogEntry, VersionedSlate, ViewWallet, WalletInfo, WalletInst,
-	WalletLCProvider,
+	NodeHeightResult, OutputCommitMapping, Slate, SlatePurpose, SlateVersion, SwapStartArgs,
+	TxLogEntry, VersionedSlate, ViewWallet, WalletInfo, WalletInst, WalletLCProvider,
 };
+
 use crate::util::logger::LoggingConfig;
 use crate::util::secp::key::SecretKey;
 use crate::util::{from_hex, Mutex, ZeroingString};
-use libwallet::{OwnershipProof, OwnershipProofValidation, RetrieveTxQueryArgs};
+use libwallet::proof::tx_proof;
+use libwallet::proof::tx_proof::VerifyProofResult;
+use libwallet::types::TxSession;
+use libwallet::{
+	wallet_lock, Context, OwnershipProof, OwnershipProofValidation, RetrieveTxQueryArgs,
+};
 use mwc_wallet_util::mwc_util::secp::key::PublicKey;
+use mwc_wallet_util::mwc_util::secp::{ContextFlag, Secp256k1};
 use mwc_wallet_util::mwc_util::static_secp_instance;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Sender};
@@ -51,6 +60,16 @@ use std::sync::Arc;
 use std::thread;
 use std::thread::JoinHandle;
 use std::time::Duration;
+
+lazy_static! {
+	// Flag that send call is in the progress. init_send_tx is not atomic because we don't want
+	// wallet to be blocked during send attempt that can take up to 2 minutes is we are using mwcmqs and other wallet is offline.
+	// Also we don't want to lock outputs before send and cancel on failure.
+	// That is we are introducing a simple flag for the send. Only one instance will be ready to go through
+	// send workflow with owner API. Ownser API ans command can act together, in worst case it will throw lock error
+	// Also Finalize need to use this lock as well, because if might use 'lock_later' that does the locking
+	pub static ref INIT_SEND_FINALIZE_TX_LOCK: Arc<Mutex<u32>> = Arc::new(Mutex::new(0));
+}
 
 /// Main interface into all wallet API functions.
 /// Wallet APIs are split into two seperate blocks of functionality
@@ -295,8 +314,7 @@ where
 		&self,
 		keychain_mask: Option<&SecretKey>,
 	) -> Result<Vec<AcctPathMapping>, Error> {
-		let mut w_lock = self.wallet_inst.lock();
-		let w = w_lock.lc_provider()?.wallet_inst()?;
+		wallet_lock!(self.wallet_inst, w);
 		// Test keychain mask, to keep API consistent
 		let _ = w.keychain(keychain_mask)?;
 		owner::accounts(&mut **w)
@@ -347,8 +365,7 @@ where
 		keychain_mask: Option<&SecretKey>,
 		label: &str,
 	) -> Result<Identifier, Error> {
-		let mut w_lock = self.wallet_inst.lock();
-		let w = w_lock.lc_provider()?.wallet_inst()?;
+		wallet_lock!(self.wallet_inst, w);
 		owner::create_account_path(&mut **w, keychain_mask, label)
 	}
 
@@ -395,8 +412,7 @@ where
 		keychain_mask: Option<&SecretKey>,
 		label: &str,
 	) -> Result<(), Error> {
-		let mut w_lock = self.wallet_inst.lock();
-		let w = w_lock.lc_provider()?.wallet_inst()?;
+		wallet_lock!(self.wallet_inst, w);
 		// Test keychain mask, to keep API consistent
 		let _ = w.keychain(keychain_mask)?;
 		owner::set_active_account(&mut **w, label)
@@ -513,7 +529,7 @@ where
 	/// let tx_slate_id = None;
 	///
 	/// // Return all TxLogEntries
-	/// let result = api_owner.retrieve_txs(None, update_from_node, tx_id, tx_slate_id, None);
+	/// let result = api_owner.retrieve_txs(None, update_from_node, tx_id, tx_slate_id, None, Some(true));
 	///
 	/// if let Ok((was_updated, tx_log_entries)) = result {
 	///     //...
@@ -527,6 +543,7 @@ where
 		tx_id: Option<u32>,
 		tx_slate_id: Option<Uuid>,
 		tx_query_args: Option<RetrieveTxQueryArgs>,
+		show_last_four_days: Option<bool>,
 	) -> Result<(bool, Vec<TxLogEntry>), Error> {
 		let tx = {
 			let t = self.status_tx.lock();
@@ -544,6 +561,7 @@ where
 			tx_id,
 			tx_slate_id,
 			tx_query_args,
+			show_last_four_days,
 		)?;
 		if self.doctest_mode {
 			res.1 = res
@@ -686,6 +704,7 @@ where
 	/// };
 	/// let result = api_owner.init_send_tx(
 	/// 	None,
+	/// 	&None,
 	/// 	&args,
 	/// 	1,
 	/// );
@@ -694,19 +713,19 @@ where
 	/// 	// Send slate somehow
 	/// 	// ...
 	/// 	// Lock our outputs if we're happy the slate was (or is being) sent
-	/// 	api_owner.tx_lock_outputs(None, &slate, None, 0);
+	/// 	api_owner.tx_lock_outputs(None, &None, &slate, None, 0);
 	/// }
 	/// ```
 
 	pub fn init_send_tx(
 		&self,
 		keychain_mask: Option<&SecretKey>,
+		tx_session: &Option<RefCell<TxSession>>,
 		args: &InitTxArgs,
 		routputs: usize, // Number of resulting outputs. Normally it is 1
 	) -> Result<Slate, Error> {
 		let address = args.address.clone();
 
-		owner::update_wallet_state(self.wallet_inst.clone(), keychain_mask, &None)?;
 		let send_args = args.send_args.clone();
 		//minimum_confirmations cannot be zero.
 		let minimum_confirmations = args.minimum_confirmations.clone();
@@ -766,28 +785,38 @@ where
 			None
 		};
 
-		let mut slate = {
-			let mut w_lock = self.wallet_inst.lock();
-			let w = w_lock.lc_provider()?.wallet_inst()?;
-			owner::init_send_tx(&mut **w, keychain_mask, &args, self.doctest_mode, routputs)?
+		// Using it as a global lock for the API
+		// Without usage it still works until the end of the block
+		let mut _send_lock = INIT_SEND_FINALIZE_TX_LOCK.lock();
+
+		let (mut slate, slatepack_secret, secp) = {
+			wallet_lock!(self.wallet_inst, w);
+			owner::update_wallet_state(&mut **w, keychain_mask, &None)?;
+
+			let slate = {
+				owner::init_send_tx(
+					&mut **w,
+					keychain_mask,
+					tx_session,
+					&args,
+					self.doctest_mode,
+					routputs,
+				)?
+			};
+
+			let keychain = w.keychain(keychain_mask)?;
+			let slatepack_secret =
+				proofaddress::payment_proof_address_dalek_secret(&keychain, None)?;
+
+			(slate, slatepack_secret, keychain.secp().clone())
 		};
 
-		match send_args {
+		let res = match send_args {
 			Some(sa) => {
 				let original_slate = slate.clone();
 
 				match sender_info {
 					Some((sender, other_wallet_info)) => {
-						let (slatepack_secret, height, secp) = {
-							let mut w_lock = self.wallet_inst.lock();
-							let w = w_lock.lc_provider()?.wallet_inst()?;
-							let keychain = w.keychain(keychain_mask)?;
-							let (height, _, _) = w.w2n_client().get_chain_tip()?;
-							let slatepack_secret =
-								proofaddress::payment_proof_address_dalek_secret(&keychain, None)?;
-							(slatepack_secret, height, keychain.secp().clone())
-						};
-
 						slate = sender
 							.send_tx(
 								true,
@@ -796,7 +825,6 @@ where
 								&slatepack_secret,
 								recipient,
 								other_wallet_info,
-								height,
 								&secp,
 							)
 							.map_err(|e| {
@@ -816,30 +844,53 @@ where
 
 				// Restore back ttl, because it can be gone
 				slate.ttl_cutoff_height = original_slate.ttl_cutoff_height.clone();
-				// Checking is sender didn't do any harm to slate
-				Slate::compare_slates_send(&original_slate, &slate)?;
 
-				self.verify_slate_messages(keychain_mask, &slate)
-					.map_err(|e| {
-						error!(
-							"Unable to validate participant messages at slate {}: {}",
-							slate.id, e
-						);
-						e
-					})?;
+				owner::verify_slate_messages(&slate).map_err(|e| {
+					error!(
+						"Unable to validate participant messages at slate {}: {}",
+						slate.id, e
+					);
+					e
+				})?;
 
-				self.tx_lock_outputs(keychain_mask, &slate, address, 0)?;
-				slate = match sa.finalize {
-					true => self.finalize_tx(keychain_mask, &slate)?,
-					false => slate,
+				let w2n_client = {
+					wallet_lock!(self.wallet_inst, w);
+
+					owner::tx_lock_outputs(
+						&mut **w,
+						keychain_mask,
+						&tx_session,
+						&slate,
+						address,
+						0,
+						self.doctest_mode,
+					)?;
+
+					slate = match sa.finalize {
+						true => {
+							let (slate_res, _context) = owner::finalize_tx(
+								&mut **w,
+								keychain_mask,
+								&tx_session,
+								&slate,
+								true,
+								self.doctest_mode,
+								args.payment_proof_recipient_address.is_some(),
+							)?;
+							slate_res
+						}
+						false => slate,
+					};
+					println!(
+						"slate [{}] finalized successfully in owner_api",
+						slate.id.to_string()
+					);
+
+					w.w2n_client().clone()
 				};
-				println!(
-					"slate [{}] finalized successfully in owner_api",
-					slate.id.to_string()
-				);
 
 				if sa.post_tx {
-					self.post_tx(keychain_mask, slate.tx_or_err()?, sa.fluff)?;
+					owner::post_tx(&w2n_client, slate.tx_or_err()?, sa.fluff)?;
 				}
 				println!(
 					"slate [{}] posted successfully in owner_api",
@@ -848,7 +899,9 @@ where
 				Ok(slate)
 			}
 			None => Ok(slate),
-		}
+		};
+
+		res
 	}
 
 	/// Issues a new invoice transaction slate, essentially a `request for payment`.
@@ -879,7 +932,7 @@ where
 	///     amount: 60_000_000_000,
 	///     ..Default::default()
 	/// };
-	/// let result = api_owner.issue_invoice_tx(None, &args);
+	/// let result = api_owner.issue_invoice_tx(None, &None, &args);
 	///
 	/// if let Ok(slate) = result {
 	///     // if okay, send to the payer to add their inputs
@@ -889,11 +942,36 @@ where
 	pub fn issue_invoice_tx(
 		&self,
 		keychain_mask: Option<&SecretKey>,
+		tx_session: &Option<RefCell<TxSession>>,
 		args: &IssueInvoiceTxArgs,
 	) -> Result<Slate, Error> {
-		let mut w_lock = self.wallet_inst.lock();
-		let w = w_lock.lc_provider()?.wallet_inst()?;
-		owner::issue_invoice_tx(&mut **w, keychain_mask, args, self.doctest_mode, 1)
+		// Using it as a global lock for the API
+		// Without usage it still works until the end of the block
+		let mut _send_lock = INIT_SEND_FINALIZE_TX_LOCK.lock();
+
+		wallet_lock!(self.wallet_inst, w);
+		owner::issue_invoice_tx(
+			&mut **w,
+			keychain_mask,
+			tx_session,
+			args,
+			self.doctest_mode,
+			1,
+		)
+	}
+
+	pub fn generate_invoice_slate(
+		&self,
+		keychain_mask: Option<&SecretKey>,
+		amount: u64,
+		tx_session: &Option<RefCell<TxSession>>,
+	) -> Result<(Slate, Context), Error> {
+		// Using it as a global lock for the API
+		// Without usage it still works until the end of the block
+		let mut _send_lock = INIT_SEND_FINALIZE_TX_LOCK.lock();
+
+		wallet_lock!(self.wallet_inst, w);
+		owner::generate_invoice_slate(&mut **w, keychain_mask, amount, tx_session)
 	}
 
 	/// Processes an invoice tranaction created by another party, essentially
@@ -943,7 +1021,7 @@ where
 	///     ..Default::default()
 	/// };
 	///
-	/// let result = api_owner.process_invoice_tx(None, &slate, &args);
+	/// let result = api_owner.process_invoice_tx(None, &None, &slate, &args);
 	///
 	/// if let Ok(slate) = result {
 	/// // If result okay, send back to the invoicer
@@ -954,10 +1032,17 @@ where
 	pub fn process_invoice_tx(
 		&self,
 		keychain_mask: Option<&SecretKey>,
+		tx_session: &Option<RefCell<TxSession>>,
 		slate: &Slate,
 		args: &InitTxArgs,
 	) -> Result<Slate, Error> {
-		owner::update_wallet_state(self.wallet_inst.clone(), keychain_mask, &None)?;
+		// Using it as a global lock for the API
+		// Without usage it still works until the end of the block
+		let mut _send_lock = INIT_SEND_FINALIZE_TX_LOCK.lock();
+
+		wallet_lock!(self.wallet_inst, w);
+
+		owner::update_wallet_state(&mut **w, keychain_mask, &None)?;
 
 		//minimum_confirmations cannot be zero.
 		let minimum_confirmations = args.minimum_confirmations.clone();
@@ -966,11 +1051,10 @@ where
 				"minimum_confirmations can not smaller than 1".to_owned(),
 			));
 		}
-		let mut w_lock = self.wallet_inst.lock();
-		let w = w_lock.lc_provider()?.wallet_inst()?;
 		owner::process_invoice_tx(
 			&mut **w,
 			keychain_mask,
+			tx_session,
 			slate,
 			args,
 			self.doctest_mode,
@@ -1022,6 +1106,7 @@ where
 	/// };
 	/// let result = api_owner.init_send_tx(
 	/// 	None,
+	/// 	&None,
 	/// 	&args,
 	/// 	1,
 	/// );
@@ -1030,22 +1115,23 @@ where
 	///		// Send slate somehow
 	///		// ...
 	///		// Lock our outputs if we're happy the slate was (or is being) sent
-	///		api_owner.tx_lock_outputs(None, &slate, None, 0);
+	///		api_owner.tx_lock_outputs(None, &None, &slate, None, 0);
 	/// }
 	/// ```
 
 	pub fn tx_lock_outputs(
 		&self,
 		keychain_mask: Option<&SecretKey>,
+		tx_session: &Option<RefCell<TxSession>>,
 		slate: &Slate,
 		address: Option<String>,
 		participant_id: usize,
 	) -> Result<(), Error> {
-		let mut w_lock = self.wallet_inst.lock();
-		let w = w_lock.lc_provider()?.wallet_inst()?;
+		wallet_lock!(self.wallet_inst, w);
 		owner::tx_lock_outputs(
 			&mut **w,
 			keychain_mask,
+			tx_session,
 			slate,
 			address,
 			participant_id,
@@ -1097,6 +1183,7 @@ where
 	/// };
 	/// let result = api_owner.init_send_tx(
 	/// 	None,
+	///     &None,
 	/// 	&args,
 	/// 	1,
 	/// );
@@ -1105,23 +1192,34 @@ where
 	///		// Send slate somehow
 	///		// ...
 	///		// Lock our outputs if we're happy the slate was (or is being) sent
-	///		let res = api_owner.tx_lock_outputs(None, &slate, None, 0);
+	///		let res = api_owner.tx_lock_outputs(None, &None, &slate, None, 0);
 	///		//
 	///		// Retrieve slate back from recipient
 	///		//
-	///		let res = api_owner.finalize_tx(None, &slate);
+	///		let res = api_owner.finalize_tx(None, &None, &slate);
 	/// }
 	/// ```
 
 	pub fn finalize_tx(
 		&self,
 		keychain_mask: Option<&SecretKey>,
+		tx_session: &Option<RefCell<TxSession>>,
 		slate: &Slate,
 	) -> Result<Slate, Error> {
-		let mut w_lock = self.wallet_inst.lock();
-		let w = w_lock.lc_provider()?.wallet_inst()?;
-		let (slate_res, _context) =
-			owner::finalize_tx(&mut **w, keychain_mask, slate, true, self.doctest_mode)?;
+		// Using it as a global lock for the API
+		// Without usage it still works until the end of the block
+		let mut _send_lock = INIT_SEND_FINALIZE_TX_LOCK.lock();
+
+		wallet_lock!(self.wallet_inst, w);
+		let (slate_res, _context) = owner::finalize_tx(
+			&mut **w,
+			keychain_mask,
+			tx_session,
+			slate,
+			true,
+			self.doctest_mode,
+			true,
+		)?;
 
 		Ok(slate_res)
 	}
@@ -1161,6 +1259,7 @@ where
 	/// };
 	/// let result = api_owner.init_send_tx(
 	/// 	None,
+	///     &None,
 	/// 	&args,
 	/// 	1,
 	/// );
@@ -1169,11 +1268,11 @@ where
 	///		// Send slate somehow
 	///		// ...
 	///		// Lock our outputs if we're happy the slate was (or is being) sent
-	///		let res = api_owner.tx_lock_outputs(None, &slate, None, 0);
+	///		let res = api_owner.tx_lock_outputs(None, &None, &slate, None, 0);
 	///		//
 	///		// Retrieve slate back from recipient
 	///		//
-	///		let res = api_owner.finalize_tx(None, &slate);
+	///		let res = api_owner.finalize_tx(None, &None, &slate);
 	///		let res = api_owner.post_tx(None, slate.tx_or_err().unwrap(), true);
 	/// }
 	/// ```
@@ -1185,8 +1284,7 @@ where
 		fluff: bool,
 	) -> Result<(), Error> {
 		let client = {
-			let mut w_lock = self.wallet_inst.lock();
-			let w = w_lock.lc_provider()?.wallet_inst()?;
+			wallet_lock!(self.wallet_inst, w);
 			// Test keychain mask, to keep API consistent
 			let _ = w.keychain(keychain_mask)?;
 			w.w2n_client().clone()
@@ -1234,6 +1332,7 @@ where
 	/// };
 	/// let result = api_owner.init_send_tx(
 	/// 	None,
+	///     &None,
 	/// 	&args,
 	/// 	1,
 	/// );
@@ -1242,7 +1341,7 @@ where
 	///		// Send slate somehow
 	///		// ...
 	///		// Lock our outputs if we're happy the slate was (or is being) sent
-	///		let res = api_owner.tx_lock_outputs(None, &slate, None, 0);
+	///		let res = api_owner.tx_lock_outputs(None, &None, &slate, None, 0);
 	///		//
 	///		// We didn't get the slate back, or something else went wrong
 	///		//
@@ -1294,7 +1393,7 @@ where
 	/// let tx_slate_id = None;
 	///
 	/// // Return all TxLogEntries
-	/// let result = api_owner.retrieve_txs(None, update_from_node, tx_id, tx_slate_id, None);
+	/// let result = api_owner.retrieve_txs(None, update_from_node, tx_id, tx_slate_id, None, None);
 	///
 	/// if let Ok((was_updated, tx_log_entries)) = result {
 	///     let stored_tx = api_owner.get_stored_tx(None, &tx_log_entries[0]).unwrap();
@@ -1308,8 +1407,7 @@ where
 		keychain_mask: Option<&SecretKey>,
 		tx_log_entry: &TxLogEntry,
 	) -> Result<Option<Transaction>, Error> {
-		let mut w_lock = self.wallet_inst.lock();
-		let w = w_lock.lc_provider()?.wallet_inst()?;
+		wallet_lock!(self.wallet_inst, w);
 		// Test keychain mask, to keep API consistent
 		let _ = w.keychain(keychain_mask)?;
 		owner::get_stored_tx(&**w, tx_log_entry)
@@ -1317,8 +1415,7 @@ where
 
 	/// Loads a stored transaction from a file
 	pub fn load_stored_tx(&self, file: &String) -> Result<Transaction, Error> {
-		let mut w_lock = self.wallet_inst.lock();
-		let w = w_lock.lc_provider()?.wallet_inst()?;
+		wallet_lock!(self.wallet_inst, w);
 		owner::load_stored_tx(&**w, file)
 	}
 
@@ -1358,6 +1455,7 @@ where
 	/// };
 	/// let result = api_owner.init_send_tx(
 	/// 	None,
+	/// 	&None,
 	/// 	&args,
 	/// 	1,
 	/// );
@@ -1366,7 +1464,7 @@ where
 	///		// Send slate somehow
 	///		// ...
 	///		// Lock our outputs if we're happy the slate was (or is being) sent
-	///		let res = api_owner.tx_lock_outputs(None, &slate, None, 0);
+	///		let res = api_owner.tx_lock_outputs(None, &None, &slate, None, 0);
 	///		//
 	///		// Retrieve slate back from recipient
 	///		//
@@ -1379,8 +1477,7 @@ where
 		slate: &Slate,
 	) -> Result<(), Error> {
 		{
-			let mut w_lock = self.wallet_inst.lock();
-			let w = w_lock.lc_provider()?.wallet_inst()?;
+			wallet_lock!(self.wallet_inst, w);
 			// Test keychain mask, to keep API consistent
 			let _ = w.keychain(keychain_mask)?;
 		}
@@ -1594,8 +1691,7 @@ where
 		keychain_mask: Option<&SecretKey>,
 	) -> Result<NodeHeightResult, Error> {
 		{
-			let mut w_lock = self.wallet_inst.lock();
-			let w = w_lock.lc_provider()?.wallet_inst()?;
+			wallet_lock!(self.wallet_inst, w);
 			// Test keychain mask, to keep API consistent
 			let _ = w.keychain(keychain_mask)?;
 		}
@@ -2213,7 +2309,7 @@ where
 	///
 	/// let res = api_owner.start_updater(None, Duration::from_secs(60));
 	///
-	/// let messages = api_owner.get_updater_messages(10000);
+	/// let messages = api_owner.get_updater_messages(Some(10000));
 	///
 	/// if let Ok(_) = res {
 	///   // ...
@@ -2221,9 +2317,12 @@ where
 	///
 	/// ```
 
-	pub fn get_updater_messages(&self, count: usize) -> Result<Vec<StatusMessage>, Error> {
+	pub fn get_updater_messages(&self, count: Option<u32>) -> Result<Vec<StatusMessage>, Error> {
 		let mut q = self.updater_messages.lock();
-		let index = q.len().saturating_sub(count);
+		let index = match count {
+			Some(count) => q.len().saturating_sub(count as usize),
+			None => 0,
+		};
 		Ok(q.split_off(index))
 	}
 
@@ -2338,13 +2437,15 @@ where
 	/// let tx_slate_id = Some(Uuid::parse_str("0436430c-2b02-624c-2032-570501212b00").unwrap());
 	///
 	/// // Return all TxLogEntries
+	/// #[cfg(feature = "grin_proof")]
 	/// let result = api_owner.retrieve_payment_proof(None, update_from_node, tx_id, tx_slate_id);
-	///
+	/// #[cfg(feature = "grin_proof")]
 	/// if let Ok(p) = result {
 	///     //...
 	/// }
 	/// ```
 
+	#[cfg(feature = "grin_proof")]
 	pub fn retrieve_payment_proof(
 		&self,
 		keychain_mask: Option<&SecretKey>,
@@ -2370,6 +2471,20 @@ where
 		)
 	}
 
+	/// ```
+	/// # mwc_wallet_api::doctest_helper_setup_doc_env!(wallet, wallet_config);
+	///
+	/// let api_owner = Owner::new(wallet.clone(), None, None);
+	/// let update_from_node = true;
+	/// let tx_id = None;
+	/// let tx_slate_id = Some(Uuid::parse_str("0436430c-2b02-624c-2032-570501212b00").unwrap());
+	///
+	/// // Return all TxLogEntries
+	/// let result = api_owner.get_stored_tx_proof(None, tx_id, tx_slate_id);
+	/// if let Ok(p) = result {
+	///     //...
+	/// }
+	/// ```
 	pub fn get_stored_tx_proof(
 		&self,
 		_keychain_mask: Option<&SecretKey>,
@@ -2416,10 +2531,11 @@ where
 	/// let tx_slate_id = Some(Uuid::parse_str("0436430c-2b02-624c-2032-570501212b00").unwrap());
 	///
 	/// // Return all TxLogEntries
+	/// #[cfg(feature = "grin_proof")]
 	/// let result = api_owner.retrieve_payment_proof(None, update_from_node, tx_id, tx_slate_id);
 	///
 	/// // The proof will likely be exported as JSON to be provided to another party
-	///
+	/// #[cfg(feature = "grin_proof")]
 	/// if let Ok(p) = result {
 	///     let valid = api_owner.verify_payment_proof(None, &p);
 	///     if let Ok(_) = valid {
@@ -2428,12 +2544,18 @@ where
 	/// }
 	/// ```
 
+	#[cfg(feature = "grin_proof")]
 	pub fn verify_payment_proof(
 		&self,
 		keychain_mask: Option<&SecretKey>,
 		proof: &PaymentProof,
 	) -> Result<(bool, bool), Error> {
 		owner::verify_payment_proof(self.wallet_inst.clone(), keychain_mask, proof)
+	}
+
+	pub fn verify_tx_proof(&self, proof: &TxProof) -> Result<VerifyProofResult, Error> {
+		let secp = Secp256k1::with_caps(ContextFlag::Commit);
+		tx_proof::verify_tx_proof_wrapper(&proof, &secp)
 	}
 
 	pub fn retrieve_ownership_proof(
@@ -2468,7 +2590,10 @@ where
 		params: &SwapStartArgs,
 	) -> Result<String, Error> {
 		// Updating wallet state first because we need to select outputs.
-		owner::update_wallet_state(self.wallet_inst.clone(), keychain_mask, &None)?;
+		{
+			wallet_lock!(self.wallet_inst, w);
+			owner::update_wallet_state(&mut **w, keychain_mask, &None)?;
+		}
 		owner_swap::swap_start(self.wallet_inst.clone(), keychain_mask, params)
 			.map_err(|e| e.into())
 	}
@@ -2715,8 +2840,7 @@ where
 		),
 		Error,
 	> {
-		let mut w_lock = self.wallet_inst.lock();
-		let w = w_lock.lc_provider()?.wallet_inst()?;
+		wallet_lock!(self.wallet_inst, w);
 		foreign::decrypt_slate(&mut **w, keychain_mask, encrypted_slate, address_index)
 	}
 
@@ -2731,8 +2855,7 @@ where
 		address_index: Option<u32>,
 		use_test_rng: bool,
 	) -> Result<VersionedSlate, Error> {
-		let mut w_lock = self.wallet_inst.lock();
-		let w = w_lock.lc_provider()?.wallet_inst()?;
+		wallet_lock!(self.wallet_inst, w);
 		foreign::encrypt_slate(
 			&mut **w,
 			keychain_mask,
@@ -2752,8 +2875,7 @@ where
 		features: OutputFeatures,
 		amount: u64,
 	) -> Result<BuiltOutput, Error> {
-		let mut w_lock = self.wallet_inst.lock();
-		let w = w_lock.lc_provider()?.wallet_inst()?;
+		wallet_lock!(self.wallet_inst, w);
 		owner::build_output(&mut **w, keychain_mask, features, amount)
 	}
 }

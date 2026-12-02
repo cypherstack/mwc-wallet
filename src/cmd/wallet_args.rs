@@ -47,6 +47,7 @@ use mwc_wallet_util::mwc_util::secp::Secp256k1;
 use mwc_wallet_util::{mwc_core as core, OnionV3Address};
 use rpassword;
 use semver::Version;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::{
 	convert::TryFrom,
@@ -294,10 +295,6 @@ pub fn parse_global_args(
 	args: &ArgMatches,
 ) -> Result<command::GlobalArgs, ParseError> {
 	let account = args.value_of("account").map(|s| s.to_string());
-	let mut show_spent = false;
-	if args.is_present("show_spent") {
-		show_spent = true;
-	}
 	let api_secret = get_first_line(config.api_secret_path.clone());
 	let node_api_secret = get_first_line(config.node_api_secret_path.clone());
 	let password = match args.value_of("pass") {
@@ -321,7 +318,6 @@ pub fn parse_global_args(
 
 	Ok(command::GlobalArgs {
 		account: account,
-		show_spent: show_spent,
 		api_secret: api_secret,
 		node_api_secret: node_api_secret,
 		password: password,
@@ -617,7 +613,7 @@ pub fn parse_send_args(args: &ArgMatches) -> Result<command::SendArgs, ParseErro
 				.unwrap()
 				.split(",")
 				.map(|s| s.to_string())
-				.collect::<Vec<String>>(),
+				.collect::<HashSet<String>>(),
 		),
 		false => None,
 	};
@@ -689,6 +685,30 @@ pub fn parse_send_args(args: &ArgMatches) -> Result<command::SendArgs, ParseErro
 			slatepack_qr: slatepack_qr,
 		})
 	}
+}
+
+pub fn parse_faucet_request_args(args: &ArgMatches) -> Result<u64, ParseError> {
+	let amount = parse_optional(args, "amount")?.unwrap_or("3.0".into());
+	let amount = core::core::amount_from_hr_string(&amount);
+	let amount = match amount {
+		Ok(a) => {
+			if a > 5000000000 {
+				return Err(ParseError::ArgumentError(
+					"Faucet single request amount is limited by 5 MWC".into(),
+				));
+			}
+			a
+		}
+		Err(e) => {
+			let msg = format!(
+				"Could not parse amount as a number with optional decimal point. e={}",
+				e
+			);
+			return Err(ParseError::ArgumentError(msg));
+		}
+	};
+
+	Ok(amount)
 }
 
 pub fn parse_receive_unpack_args(args: &ArgMatches) -> Result<command::ReceiveArgs, ParseError> {
@@ -810,7 +830,6 @@ pub fn parse_process_invoice_args(
 	args: &ArgMatches,
 	prompt: bool,
 	slatepack_secret: &DalekSecretKey,
-	height: u64,
 	secp: &Secp256k1,
 ) -> Result<command::ProcessInvoiceArgs, ParseError> {
 	// TODO: display and prompt for confirmation of what we're doing
@@ -861,7 +880,7 @@ pub fn parse_process_invoice_args(
 
 	let slate = match &tx_file {
 		Some(file_name) => PathToSlateGetter::build_form_path(file_name.into())
-			.get_tx(Some(&slatepack_secret), height, &secp)
+			.get_tx(Some(&slatepack_secret), &secp)
 			.map_err(|e| {
 				ParseError::IOError(format!(
 					"Unable to read slate data from file {}, {}",
@@ -870,7 +889,7 @@ pub fn parse_process_invoice_args(
 			})?,
 		None => match &input_slatepack_message {
 			Some(message) => PathToSlateGetter::build_form_str(message.clone())
-				.get_tx(Some(&slatepack_secret), height, &secp)
+				.get_tx(Some(&slatepack_secret), &secp)
 				.map_err(|e| {
 					ParseError::IOError(format!(
 						"Unable to read slate data from the content, {}",
@@ -974,6 +993,12 @@ pub fn parse_check_args(args: &ArgMatches) -> Result<command::CheckArgs, ParseEr
 	})
 }
 
+pub fn parse_outputs_args(args: &ArgMatches) -> Result<command::OutputsArgs, ParseError> {
+	Ok(command::OutputsArgs {
+		show_spent: args.is_present("show_spent"),
+	})
+}
+
 pub fn parse_txs_args(args: &ArgMatches) -> Result<command::TxsArgs, ParseError> {
 	let tx_id = match args.value_of("id") {
 		None => None,
@@ -997,10 +1022,14 @@ pub fn parse_txs_args(args: &ArgMatches) -> Result<command::TxsArgs, ParseError>
 		None => None,
 		Some(c) => Some(parse_u64(c, "count")? as u32),
 	};
+
+	let show_last_four_days = args.is_present("show_last_four_days");
+
 	Ok(command::TxsArgs {
 		id: tx_id,
 		tx_slate_id: tx_slate_id,
 		count: count,
+		show_last_four_days: Some(show_last_four_days),
 	})
 }
 
@@ -1787,21 +1816,19 @@ where
 			command::issue_invoice_tx(owner_api, km, a)
 		}
 		("pay", Some(args)) => {
-			let (slatepack_secret, height, secp) = {
+			let (slatepack_secret, secp) = {
 				let mut w_lock = owner_api.wallet_inst.lock();
 				let w = w_lock.lc_provider()?.wallet_inst()?;
 				let keychain = w.keychain(km)?;
 				let slatepack_secret =
 					proofaddress::payment_proof_address_dalek_secret(&keychain, None)?;
-				let (height, _, _) = w.w2n_client().get_chain_tip()?;
-				(slatepack_secret, height, keychain.secp().clone())
+				(slatepack_secret, keychain.secp().clone())
 			};
 
 			let a = arg_parse!(parse_process_invoice_args(
 				&args,
 				!test_mode,
 				&slatepack_secret,
-				height,
 				&secp,
 			));
 			command::process_invoice(
@@ -1822,12 +1849,16 @@ where
 				wallet_config.dark_background_color_scheme.unwrap_or(true),
 			)
 		}
-		("outputs", Some(_)) => command::outputs(
-			owner_api,
-			km,
-			&global_wallet_args,
-			wallet_config.dark_background_color_scheme.unwrap_or(true),
-		),
+		("outputs", Some(args)) => {
+			let a = arg_parse!(parse_outputs_args(&args));
+			command::outputs(
+				owner_api,
+				km,
+				&global_wallet_args,
+				a,
+				wallet_config.dark_background_color_scheme.unwrap_or(true),
+			)
+		}
 		("txs", Some(args)) => {
 			let a = arg_parse!(parse_txs_args(&args));
 			command::txs(
@@ -1842,7 +1873,7 @@ where
 			let a = arg_parse!(parse_post_args(&args));
 			command::post(owner_api, km, a)
 		}
-		// Submit is a synonim for 'post'. Since MWC intoduce it ealier, let's keep it
+		// Submit is a synonim for 'post'. Since MWC introduce it earlier, let's keep it
 		("submit", Some(args)) => {
 			let a = arg_parse!(parse_submit_args(&args));
 			command::submit(owner_api, km, a)
@@ -1903,12 +1934,22 @@ where
 			)
 		}
 		("integrity", Some(args)) => {
+			#[allow(unused_variables)]
 			let a = arg_parse!(parse_integrity_args(&args));
-			command::integrity(owner_api.wallet_inst.clone(), km, a)
+			#[cfg(feature = "libp2p")]
+			return command::integrity(owner_api.wallet_inst.clone(), km, a);
+			#[cfg(not(feature = "libp2p"))]
+			println!("integrity feature is not included in this release");
+			Ok(())
 		}
 		("messaging", Some(args)) => {
+			#[allow(unused_variables)]
 			let a = arg_parse!(parse_messaging_args(&args));
-			command::messaging(owner_api.wallet_inst.clone(), km, a)
+			#[cfg(feature = "libp2p")]
+			return command::messaging(owner_api.wallet_inst.clone(), km, a);
+			#[cfg(not(feature = "libp2p"))]
+			println!("messaging feature is not included in this release");
+			Ok(())
 		}
 		("send_marketplace_message", Some(args)) => {
 			let a = arg_parse!(parse_send_marketplace_message(&args));
@@ -1928,6 +1969,10 @@ where
 		("validate_ownership_proof", Some(args)) => {
 			let proof = arg_parse!(parse_required(args, "proof"));
 			command::validate_ownership_proof(owner_api, km, proof)
+		}
+		("faucet_request", Some(args)) => {
+			let amount = arg_parse!(parse_faucet_request_args(&args));
+			command::fauset_request(owner_api, km, amount, Some(mqs_config.clone()))
 		}
 		(cmd, _) => {
 			return Err(Error::ArgumentError(format!(

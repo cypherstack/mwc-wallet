@@ -26,11 +26,15 @@ use crate::mwc_core::libtx::{
 use crate::mwc_keychain::{Identifier, Keychain};
 use crate::mwc_util::secp::key::SecretKey;
 use crate::mwc_util::secp::pedersen::Commitment;
+#[cfg(feature = "grin_proof")]
 use crate::proof::proofaddress;
 use crate::slate::Slate;
 use crate::types::*;
+use mwc_wallet_util::mwc_core::libtx::{inputs_for_fee_points, inputs_for_minimal_fee};
 use mwc_wallet_util::mwc_util as util;
-use std::collections::HashMap;
+use mwc_wallet_util::mwc_util::ToHex;
+use std::cell::RefCell;
+use std::collections::HashSet;
 
 /// Initialize a transaction on the sender side, returns a corresponding
 /// libwallet transaction slate with the appropriate inputs selected,
@@ -40,9 +44,9 @@ use std::collections::HashMap;
 pub fn build_send_tx<'a, T: ?Sized, C, K>(
 	wallet: &mut T,
 	keychain: &K,
-	keychain_mask: Option<&SecretKey>,
 	slate: &mut Slate,
 	min_fee: &Option<u64>,
+	fixed_fee: Option<u64>, // Max fee to limit fee for late_lock case
 	minimum_confirmations: u64,
 	max_outputs: usize,
 	change_outputs: usize,
@@ -51,8 +55,8 @@ pub fn build_send_tx<'a, T: ?Sized, C, K>(
 	participant_id: usize,
 	use_test_nonce: bool,
 	is_initiator: bool,
-	outputs: &Option<Vec<String>>, // outputs to include into the transaction
-	routputs: usize,               // Number of resulting outputs. Normally it is 1
+	outputs: &Option<HashSet<String>>, // outputs to include into the transaction
+	routputs: usize,                   // Number of resulting outputs. Normally it is 1
 	exclude_change_outputs: bool,
 	change_output_minimum_confirmations: u64,
 	message: Option<String>,
@@ -65,10 +69,10 @@ where
 {
 	let (elems, inputs, change_amounts_derivations, fee) = select_send_tx(
 		wallet,
-		keychain_mask,
 		slate.amount,
 		amount_includes_fee,
 		min_fee,
+		fixed_fee,
 		slate.height,
 		minimum_confirmations,
 		max_outputs,
@@ -104,6 +108,10 @@ where
 			slate.amount,
 			slate.fee,
 			message,
+			0, // lock_height is none, Plain Tx Kernel
+			0 as u8,
+			slate.ttl_cutoff_height.clone(),
+			slate.compact_slate,
 		)
 	} else {
 		// Legacy part
@@ -116,6 +124,10 @@ where
 			slate.amount,
 			slate.fee,
 			message,
+			0, // lock_height is none, Plain Tx Kernel
+			0 as u8,
+			slate.ttl_cutoff_height.clone(),
+			slate.compact_slate,
 		)
 	};
 
@@ -124,15 +136,9 @@ where
 		context.add_input(&input.key_id, &input.mmr_index, input.value);
 	}
 
-	let mut commits: HashMap<Identifier, Option<String>> = HashMap::new();
-
 	// Store change output(s) and cached commits
 	for (change_amount, id, mmr_index) in &change_amounts_derivations {
 		context.add_output(&id, &mmr_index, *change_amount);
-		commits.insert(
-			id.clone(),
-			wallet.calc_commit_for_cache(keychain_mask, *change_amount, &id)?,
-		);
 	}
 
 	Ok(context)
@@ -143,6 +149,7 @@ where
 pub fn lock_tx_context<'a, T: ?Sized, C, K>(
 	wallet: &mut T,
 	keychain_mask: Option<&SecretKey>,
+	tx_session: &Option<RefCell<TxSession>>,
 	slate: &Slate,
 	current_height: u64,
 	context: &Context,
@@ -154,147 +161,186 @@ where
 	C: NodeClient + 'a,
 	K: Keychain + 'a,
 {
-	let mut output_commits: HashMap<Identifier, (Option<String>, u64)> = HashMap::new();
+	let mut output_commits: Vec<(Identifier, Commitment, u64)> = Vec::new();
 	// Store cached commits before locking wallet
-	let mut total_change = 0;
-	for (id, _, change_amount) in &context.get_outputs() {
-		output_commits.insert(
+	for (id, _, change_amount) in context.get_outputs() {
+		output_commits.push((
 			id.clone(),
-			(
-				wallet.calc_commit_for_cache(keychain_mask, *change_amount, &id)?,
-				*change_amount,
-			),
-		);
-		total_change += change_amount;
+			wallet.calc_commit(keychain_mask, change_amount, &id)?,
+			change_amount,
+		));
 	}
 
-	debug!("Change amount is: {}", total_change);
+	let mut input_commits: Vec<(Identifier, Option<u64>, Commitment, u64)> = Vec::new();
+	// Store cached commits before locking wallet
+	for (id, mmr, amount) in context.get_inputs() {
+		input_commits.push((
+			id.clone(),
+			mmr,
+			wallet.calc_commit(keychain_mask, amount, &id)?,
+			amount,
+		));
+	}
 
 	let keychain = wallet.keychain(keychain_mask)?;
 
-	let tx_entry = {
-		let lock_inputs = context.get_inputs();
-		let messages = Some(slate.participant_messages());
-		let slate_id = slate.id;
-		let height = current_height;
-		let parent_key_id = context.parent_key_id.clone();
-		let mut batch = wallet.batch(keychain_mask)?;
+	let messages = Some(slate.participant_messages());
+	let slate_id = slate.id;
+	let height = current_height;
+	let parent_key_id = context.parent_key_id.clone();
 
-		// Check if such transaction already exist. It is very possible for lock after case.
-		let found_tx = batch
-			.tx_log_iter()
-			.filter(|tx_entry| {
-				if tx_entry.tx_type != TxLogEntryType::TxSent {
-					return false;
-				}
-				match tx_entry.tx_slate_id {
-					None => false,
-					Some(uuid) => uuid == slate_id,
-				}
-			})
-			.next();
-
-		let mut t = match found_tx {
-			Some(tx) => tx,
-			None => {
-				// Creating a new record
-				let log_id = batch.next_tx_log_id(&parent_key_id)?;
-				TxLogEntry::new(parent_key_id.clone(), TxLogEntryType::TxSent, log_id)
-			}
-		};
-
-		t.tx_slate_id = Some(slate_id);
-		let filename = format!("{}.mwctx", slate_id);
-		t.stored_tx = Some(filename);
-		t.fee = Some(context.fee);
-		t.ttl_cutoff_height = slate.ttl_cutoff_height;
-		if t.ttl_cutoff_height == Some(0) {
-			t.ttl_cutoff_height = None;
+	let found_tx = match tx_session {
+		Some(tx) => tx.borrow().get_tx_log_entry().clone(),
+		None => {
+			let batch = wallet.batch(keychain_mask)?;
+			// Check if such transaction already exist. It is very possible for lock after case.
+			batch
+				.tx_log_iter()
+				.filter(|tx_entry| {
+					if tx_entry.tx_type != TxLogEntryType::TxSent {
+						return false;
+					}
+					match tx_entry.tx_slate_id {
+						None => false,
+						Some(uuid) => uuid == slate_id,
+					}
+				})
+				.next()
 		}
-
-		t.address = address;
-
-		if let Ok(e) = slate.calc_excess(keychain.secp(), Some(&keychain), current_height) {
-			t.kernel_excess = Some(e)
-		}
-		if let Some(e) = excess_override {
-			debug_assert!(slate.compact_slate);
-			t.kernel_excess = Some(e)
-		}
-		t.kernel_lookup_min_height = Some(current_height);
-
-		let mut amount_debited = 0;
-		t.num_inputs = lock_inputs.len();
-		t.input_commits = context.input_commits.clone();
-
-		if context.late_lock_args.is_none() || !t.input_commits.is_empty() {
-			for id in lock_inputs {
-				let mut coin = batch.get(&id.0, &id.1)?;
-				coin.tx_log_entry = Some(t.id);
-				amount_debited += coin.value;
-				batch.lock_output(&mut coin)?;
-			}
-			t.amount_debited = amount_debited;
-		} else {
-			// It is lock later case. No inputs does exist yet.
-			t.amount_debited = slate.amount;
-		}
-
-		t.messages = messages;
-
-		// store extra payment proof info, if required
-		if let Some(ref p) = slate.payment_proof {
-			let sender_address_path = match context.payment_proof_derivation_index {
-				Some(p) => p,
-				None => {
-					return Err(Error::PaymentProof(
-						"Payment proof derivation index required".to_owned(),
-					));
-				}
-			};
-			// MQS type because public key is requred
-			let sender_a = proofaddress::payment_proof_address_from_index(
-				&keychain,
-				sender_address_path,
-				proofaddress::ProofAddressType::MQS,
-			)?;
-			t.payment_proof = Some(StoredProofInfo {
-				receiver_address: p.receiver_address.clone(),
-				receiver_signature: p.receiver_signature.clone(),
-				sender_address: sender_a,
-				sender_address_path,
-				sender_signature: None,
-			});
-		};
-
-		// write the output representing our change
-		t.num_outputs = context.output_commits.len();
-		t.output_commits = context.output_commits.clone();
-		for (id, _, _) in &context.get_outputs() {
-			let (commit, change_amount) = output_commits.get(&id).unwrap().clone();
-			t.amount_credited += change_amount;
-			batch.save(OutputData {
-				root_key_id: parent_key_id.clone(),
-				key_id: id.clone(),
-				n_child: id.to_path().last_path_index(),
-				commit: commit,
-				mmr_index: None,
-				value: change_amount,
-				status: OutputStatus::Unconfirmed,
-				height: height,
-				lock_height: 0,
-				is_coinbase: false,
-				tx_log_entry: Some(t.id),
-			})?;
-		}
-		batch.save_tx_log_entry(t.clone(), &parent_key_id)?;
-		batch.commit()?;
-		t
 	};
-	wallet.store_tx(
-		&format!("{}", tx_entry.tx_slate_id.unwrap()),
-		slate.tx_or_err()?,
-	)?;
+
+	let (mut t, need_new_id) = match found_tx {
+		Some(tx) => (tx, false),
+		None => {
+			// Creating a new record
+			(
+				TxLogEntry::new(parent_key_id.clone(), TxLogEntryType::TxSent, 0),
+				true,
+			)
+		}
+	};
+
+	t.tx_slate_id = Some(slate_id);
+	let filename = format!("{}.mwctx", slate_id);
+	t.stored_tx = Some(filename);
+	t.fee = Some(context.fee);
+	t.ttl_cutoff_height = context.ttl_cutoff_height;
+	if t.ttl_cutoff_height == Some(0) {
+		t.ttl_cutoff_height = None;
+	}
+
+	t.address = address;
+
+	if let Ok(e) = slate.calc_excess(keychain.secp()) {
+		t.kernel_excess = Some(e)
+	}
+	if let Some(e) = excess_override {
+		debug_assert!(slate.compact_slate);
+		t.kernel_excess = Some(e)
+	}
+	t.kernel_lookup_min_height = Some(current_height);
+
+	t.num_inputs = context.input_commits.len();
+	t.input_commits = context.input_commits.clone();
+
+	if context.late_lock_args.is_none() || !t.input_commits.is_empty() {
+		t.num_inputs = input_commits.len();
+		t.input_commits.clear();
+		t.amount_debited = 0;
+		for (_id, _mmr, commit, amount) in &input_commits {
+			t.amount_debited += amount;
+			t.input_commits.push(commit.clone());
+		}
+	} else {
+		// It is lock later case. No inputs does exist yet.
+		t.amount_debited = slate.amount;
+	}
+
+	t.messages = messages;
+
+	// store extra payment proof info, if required
+	#[cfg(feature = "grin_proof")]
+	if let Some(ref p) = slate.payment_proof {
+		let sender_address_path = match context.payment_proof_derivation_index {
+			Some(p) => p,
+			None => {
+				return Err(Error::PaymentProof(
+					"Payment proof derivation index required".to_owned(),
+				));
+			}
+		};
+		// MQS type because public key is requred
+		let sender_a = proofaddress::payment_proof_address_from_index(
+			&keychain,
+			sender_address_path,
+			proofaddress::ProofAddressType::MQS,
+		)?;
+		t.payment_proof = Some(StoredProofInfo {
+			receiver_address: p.receiver_address.clone(),
+			receiver_signature: p.receiver_signature.clone(),
+			sender_address: sender_a,
+			sender_address_path,
+			sender_signature: None,
+		});
+	};
+
+	// write the output representing our change
+	t.num_outputs = 0;
+	t.output_commits.clear();
+	let mut outputs = Vec::new();
+	for (id, commit, change_amount) in output_commits {
+		t.amount_credited += change_amount;
+		t.num_outputs += 1;
+		t.output_commits.push(commit.clone());
+		outputs.push(OutputData {
+			root_key_id: parent_key_id.clone(),
+			key_id: id.clone(),
+			n_child: id.to_path().last_path_index(),
+			commit: Some(ToHex::to_hex(&commit)),
+			mmr_index: None,
+			value: change_amount,
+			status: OutputStatus::Unconfirmed,
+			height: height,
+			lock_height: 0,
+			is_coinbase: false,
+			tx_log_entry: Some(t.id),
+		});
+	}
+
+	match tx_session {
+		Some(tx) => {
+			let mut tx = tx.borrow_mut();
+			tx.set_tx_log_entry(t.clone());
+			tx.set_outputs(outputs);
+			tx.set_input_commits(input_commits);
+			tx.set_transaction(slate.tx_or_err()?.clone());
+		}
+		None => {
+			{
+				let mut batch = wallet.batch(keychain_mask)?;
+
+				if need_new_id {
+					let log_id = batch.next_tx_log_id(&parent_key_id)?;
+					t.id = log_id;
+				}
+
+				for out in outputs {
+					batch.save(out)?;
+				}
+
+				for (id, mmr, _commit, _amount) in input_commits {
+					let mut coin = batch.get(&id, &mmr)?;
+					coin.tx_log_entry = Some(t.id);
+					batch.lock_output(&mut coin)?;
+				}
+
+				batch.save_tx_log_entry(t.clone(), &parent_key_id)?;
+				batch.commit()?;
+			}
+
+			wallet.store_tx(&format!("{}", slate.id), slate.tx_or_err()?)?;
+		}
+	}
 	Ok(())
 }
 
@@ -305,6 +351,7 @@ where
 pub fn build_recipient_output<'a, T: ?Sized, C, K>(
 	wallet: &mut T,
 	keychain_mask: Option<&SecretKey>,
+	tx_session: &Option<RefCell<TxSession>>,
 	slate: &mut Slate,
 	current_height: u64,
 	address: Option<String>,
@@ -334,7 +381,7 @@ where
 		for oaui in output_amounts_unwrapped {
 			sum = sum + oaui;
 			key_vec_amounts.push((
-				keys::next_available_key(wallet, keychain_mask, Some(&parent_key_id))?,
+				keys::next_available_key(wallet, Some(&parent_key_id))?,
 				oaui,
 			));
 			i = i + 1;
@@ -359,7 +406,7 @@ where
 				let key_str = key_id_opt.unwrap();
 				Identifier::from_hex(key_str)?
 			} else {
-				keys::next_available_key(wallet, keychain_mask, Some(&parent_key_id))?
+				keys::next_available_key(wallet, Some(&parent_key_id))?
 			};
 
 			let output_amount: u64 = if i == num_outputs - 1 {
@@ -410,6 +457,10 @@ where
 			amount,
 			slate.fee,
 			message,
+			slate.get_lock_height(),
+			slate.get_kernel_features(),
+			slate.ttl_cutoff_height.clone(),
+			slate.compact_slate,
 		)
 	} else {
 		// Legacy model
@@ -422,6 +473,10 @@ where
 			amount,
 			slate.fee,
 			message,
+			slate.get_lock_height(),
+			slate.get_kernel_features(),
+			slate.ttl_cutoff_height.clone(),
+			slate.compact_slate,
 		)
 	};
 
@@ -434,18 +489,12 @@ where
 	let mut commit_vec = Vec::new();
 	let mut commit_ped = Vec::new();
 	for kva in &key_vec_amounts {
-		let commit = wallet.calc_commit_for_cache(keychain_mask, kva.1, &kva.0)?;
-		if let Some(cm) = commit.clone() {
-			commit_ped.push(Commitment::from_vec(util::from_hex(&cm).map_err(|e| {
-				Error::GenericError(format!("Output commit parse error, {}", e))
-			})?));
-		}
-		commit_vec.push(commit);
+		let commit = wallet.calc_commit(keychain_mask, kva.1, &kva.0)?;
+		commit_ped.push(commit);
+		commit_vec.push(Some(commit.to_hex()));
 	}
 
-	let mut batch = wallet.batch(keychain_mask)?;
-	let log_id = batch.next_tx_log_id(&parent_key_id)?;
-	let mut t = TxLogEntry::new(parent_key_id.clone(), TxLogEntryType::TxReceived, log_id);
+	let mut t = TxLogEntry::new(parent_key_id.clone(), TxLogEntryType::TxReceived, 0);
 	t.tx_slate_id = Some(slate_id);
 	t.amount_credited = amount;
 	t.address = address;
@@ -463,15 +512,15 @@ where
 	}
 
 	// when invoicing, this will be invalid
-	if let Ok(e) = slate.calc_excess(keychain.secp(), Some(&keychain), current_height) {
+	if let Ok(e) = slate.calc_excess(keychain.secp()) {
 		t.kernel_excess = Some(e)
 	}
 	t.kernel_lookup_min_height = Some(current_height);
-	batch.save_tx_log_entry(t.clone(), &parent_key_id)?;
 
 	let mut i = 0;
+	let mut outputs = Vec::new();
 	for kva in &key_vec_amounts {
-		batch.save(OutputData {
+		outputs.push(OutputData {
 			root_key_id: parent_key_id.clone(),
 			key_id: kva.0.clone(),
 			mmr_index: None,
@@ -482,15 +531,53 @@ where
 			height: height,
 			lock_height: 0,
 			is_coinbase: false,
-			tx_log_entry: Some(log_id),
-		})?;
+			tx_log_entry: None,
+		});
 		i = i + 1;
 	}
-	batch.commit()?;
+
+	match tx_session {
+		Some(tx) => {
+			tx.borrow_mut().set_tx_log_entry(t.clone());
+			tx.borrow_mut().set_outputs(outputs);
+		}
+		None => {
+			let mut batch = wallet.batch(keychain_mask)?;
+			let log_id = batch.next_tx_log_id(&parent_key_id)?;
+			t.id = log_id;
+
+			batch.save_tx_log_entry(t.clone(), &parent_key_id)?;
+
+			for mut out in outputs {
+				out.tx_log_entry = Some(log_id);
+				batch.save(out)?;
+			}
+			batch.commit()?;
+		}
+	}
 
 	// returning last key that was used in the chain.
 	// That suppose to satisfy all caller needs
 	Ok((key_vec_amounts.last().unwrap().0.clone(), context, t))
+}
+
+fn calc_fees(
+	input_num: usize,
+	output_num: usize,
+	min_fee: &Option<u64>,
+	fixed_fee: &Option<u64>, // Max fee to limit fee for late_lock case
+) -> Result<u64, Error> {
+	let mut fee = tx_fee(input_num, output_num, 1);
+	if let Some(min_fee) = min_fee {
+		fee = std::cmp::max(*min_fee, fee);
+	}
+	if let Some(fixed_fee) = fixed_fee {
+		if fee > *fixed_fee {
+			return Err(Error::Fee(format!("Unable to finalize transaction with already locked fee {}. Please cancel transaction and retry, or use more outputs to reduce the fee.", fixed_fee)));
+		}
+		fee = *fixed_fee;
+	}
+	Ok(fee)
 }
 
 /// Builds a transaction to send to someone from the HD seed associated with the
@@ -498,18 +585,18 @@ where
 /// selecting outputs to spend and building the change.
 pub fn select_send_tx<'a, T: ?Sized, C, K, B>(
 	wallet: &mut T,
-	keychain_mask: Option<&SecretKey>,
 	amount: u64,
 	amount_includes_fee: bool,
 	min_fee: &Option<u64>,
+	fixed_fee: Option<u64>, // Max fee to limit fee for late_lock case
 	current_height: u64,
 	minimum_confirmations: u64,
 	max_outputs: usize,
 	change_outputs: usize,
 	selection_strategy_is_use_all: bool,
 	parent_key_id: &Identifier,
-	outputs: &Option<Vec<String>>, // outputs to include into the transaction
-	routputs: usize,               // Number of resulting outputs. Normally it is 1
+	outputs: &Option<HashSet<String>>, // outputs to include into the transaction
+	routputs: usize,                   // Number of resulting outputs. Normally it is 1
 	exclude_change_outputs: bool,
 	change_output_minimum_confirmations: u64,
 	include_inputs_in_sum: bool, // Legacy workflow value is true
@@ -533,6 +620,7 @@ where
 		amount,
 		amount_includes_fee,
 		min_fee,
+		fixed_fee,
 		current_height,
 		minimum_confirmations,
 		max_outputs,
@@ -549,7 +637,6 @@ where
 	let (parts, change_amounts_derivations) = inputs_and_change(
 		&coins,
 		wallet,
-		keychain_mask,
 		amount,
 		fee,
 		change_outputs,
@@ -560,6 +647,20 @@ where
 	Ok((parts, coins, change_amounts_derivations, fee))
 }
 
+// return:  (optimal_outputs_num, min_outputs_num)
+fn calculate_optimal_min_optputs(
+	fixed_fee: &Option<u64>,
+	outputs_num: usize,
+) -> (usize, Option<usize>) {
+	match fixed_fee {
+		Some(fixed_fee) => {
+			let need_inputs_min = inputs_for_fee_points(*fixed_fee, outputs_num, 1);
+			(need_inputs_min, Some(need_inputs_min))
+		}
+		None => (inputs_for_minimal_fee(outputs_num, 1), None),
+	}
+}
+
 /// Select outputs and calculating fee.
 /// fee - can be larger that standard fee, but never smaller.
 pub fn select_coins_and_fee<'a, T: ?Sized, C, K>(
@@ -567,14 +668,15 @@ pub fn select_coins_and_fee<'a, T: ?Sized, C, K>(
 	amount: u64,
 	amount_includes_fee: bool,
 	min_fee: &Option<u64>,
+	fixed_fee: Option<u64>, // Max fee to limit fee for late_lock case
 	current_height: u64,
 	minimum_confirmations: u64,
 	max_outputs: usize,
 	change_outputs: usize,
 	selection_strategy_is_use_all: bool,
 	parent_key_id: &Identifier,
-	outputs: &Option<Vec<String>>, // outputs to include into the transaction
-	routputs: usize,               // Number of resulting outputs. Normally it is 1
+	outputs: &Option<HashSet<String>>, // outputs to include into the transaction
+	routputs: usize,                   // Number of resulting outputs. Normally it is 1
 	exclude_change_outputs: bool,
 	change_output_minimum_confirmations: u64,
 ) -> Result<
@@ -591,59 +693,55 @@ where
 	C: NodeClient + 'a,
 	K: Keychain + 'a,
 {
+	// First attempt to spend without change
+	let (optimal_outputs_num, min_outputs_num) =
+		calculate_optimal_min_optputs(&fixed_fee, routputs);
+
 	// select some spendable coins from the wallet
-	let (_, mut coins) = select_coins(
+	let mut coins = select_coins(
 		wallet,
 		amount,
 		current_height,
 		minimum_confirmations,
-		max_outputs.saturating_sub(routputs + change_outputs), // Exclude number sof outpus
+		max_outputs.saturating_sub(routputs), // Exclude number sof outpus
 		selection_strategy_is_use_all,
 		parent_key_id,
 		outputs, // outputs to include into the transaction
 		exclude_change_outputs,
 		change_output_minimum_confirmations,
+		optimal_outputs_num,
+		min_outputs_num,
 	);
 
-	if coins.len() + routputs + change_outputs > max_outputs {
+	if coins.len() + routputs > max_outputs {
 		return Err(Error::TooLargeSlate(max_outputs))?;
 	}
 
-	// sender is responsible for setting the fee on the partial tx
-	// recipient should double check the fee calculation and not blindly trust the
-	// sender
-
-	// TODO - Is it safe to spend without a change output? (1 input -> 1 output)
-	// TODO - Does this not potentially reveal the senders private key?
-	//
 	// First attempt to spend without change
 	assert!(routputs >= 1); // Normally it is 1
 
-	let mut fee = tx_fee(coins.len(), routputs, 1);
-	if let Some(min_fee) = min_fee {
-		fee = std::cmp::max(*min_fee, fee);
-	}
-
+	let mut fee = calc_fees(coins.len(), routputs, min_fee, &fixed_fee)?;
 	let mut total: u64 = coins.iter().map(|c| c.value).sum();
 	let mut amount_with_fee = match amount_includes_fee {
 		true => amount,
 		false => amount + fee,
 	};
 
-	let num_outputs = change_outputs + routputs;
-
-	// We don't want to have large transactions because of storage
-
-	// We need to add a change address or amount with fee is more than total
+	// If change required...
 	if total != amount_with_fee {
-		fee = tx_fee(coins.len(), num_outputs, 1);
-		if let Some(min_fee) = min_fee {
-			fee = std::cmp::max(*min_fee, fee);
-		}
+		// reseting to trigger first retry cycle
+		total = 0;
+
+		let num_outputs = change_outputs + routputs;
+
+		// Here fixed fee ignored with purpose, it is not a case here, fixed can be broken
 		amount_with_fee = match amount_includes_fee {
 			true => amount,
-			false => amount + fee,
+			false => amount + calc_fees(coins.len(), num_outputs, min_fee, &None)?,
 		};
+
+		let (optimal_outputs_num, min_outputs_num) =
+			calculate_optimal_min_optputs(&fixed_fee, num_outputs);
 
 		// Here check if we have enough outputs for the amount including fee otherwise
 		// look for other outputs and check again
@@ -658,19 +756,24 @@ where
 				amount_with_fee,
 				current_height,
 				minimum_confirmations,
-				max_outputs,
+				max_outputs.saturating_sub(num_outputs),
 				selection_strategy_is_use_all,
 				parent_key_id,
 				outputs,
 				exclude_change_outputs,
 				change_output_minimum_confirmations,
-			)
-			.1;
-			fee = tx_fee(coins.len(), num_outputs, 1);
-			if let Some(min_fee) = min_fee {
-				fee = std::cmp::max(*min_fee, fee);
+				optimal_outputs_num,
+				min_outputs_num,
+			);
+
+			if coins.len() + num_outputs > max_outputs {
+				return Err(Error::TooLargeSlate(max_outputs))?;
 			}
+
+			fee = calc_fees(coins.len(), num_outputs, min_fee, &fixed_fee)?;
+
 			total = coins.iter().map(|c| c.value).sum();
+			let prev_amount_with_fee = amount_with_fee;
 			amount_with_fee = match amount_includes_fee {
 				true => amount,
 				false => amount + fee,
@@ -678,7 +781,7 @@ where
 
 			// Checking if new solution is better (has more outputs)
 			// Don't checking outputs limit because light overcounting is fine
-			if coins.len() <= coins_len {
+			if coins.len() <= coins_len && prev_amount_with_fee >= amount_with_fee {
 				break;
 			}
 		}
@@ -707,7 +810,6 @@ where
 pub fn inputs_and_change<'a, T: ?Sized, C, K, B>(
 	coins: &[OutputData],
 	wallet: &mut T,
-	keychain_mask: Option<&SecretKey>,
 	amount: u64,
 	fee: u64,
 	num_change_outputs: usize,
@@ -752,6 +854,18 @@ where
 	if change == 0 {
 		debug!("No change (sending exactly amount + fee), no change outputs to build");
 	} else {
+		// we don't want part_change to be zero. Also we really don't want many small change outputs
+		// If change less then 0.1 MWC, let's make it in one output.  1-in 2-out Tx fee will is: 4*2+1-1 = 0.008 MWC
+		// We don't want many small outputs like that
+		let num_change_outputs = if num_change_outputs > 1
+			&& change / (num_change_outputs as u64) < 100_000_000
+		{
+			warn!("Transaction requested has {} change outputs with change amount {}. We don't want create many small outputs, the number of change outputs is reduced to 1", num_change_outputs, change);
+			std::cmp::max((change / 100_000_000) as usize, 1)
+		} else {
+			num_change_outputs
+		};
+
 		debug!(
 			"Building change outputs: total change: {} ({} outputs)",
 			change, num_change_outputs
@@ -768,7 +882,7 @@ where
 				part_change
 			};
 
-			let change_key = wallet.next_child(keychain_mask, None, Some(current_height))?;
+			let change_key = wallet.next_child(None, Some(current_height))?;
 
 			change_amounts_derivations.push((change_amount, change_key.clone(), None));
 			parts.push(build::output(change_amount, change_key));
@@ -793,17 +907,19 @@ pub fn select_coins<'a, T: ?Sized, C, K>(
 	max_outputs: usize,
 	select_all: bool,
 	parent_key_id: &Identifier,
-	outputs: &Option<Vec<String>>, // outputs to include into the transaction
+	outputs: &Option<HashSet<String>>, // outputs to include into the transaction
 	exclude_change_outputs: bool,
 	change_output_minimum_confirmations: u64,
-) -> (usize, Vec<OutputData>)
+	optimal_outputs_num: usize,
+	min_outputs_num: Option<usize>, // Minimal number of outputs. Needs to keep fee below some threshold (fee can be already fixed, so need it to be lower)
+) -> Vec<OutputData>
 //    max_outputs_available, Outputs
 where
 	T: WalletBackend<'a, C, K>,
 	C: NodeClient + 'a,
 	K: Keychain + 'a,
 {
-	let mut change_outputs: HashMap<String, u32> = HashMap::new();
+	let mut change_outputs: HashSet<String> = HashSet::new();
 	if exclude_change_outputs {
 		let txs: Vec<TxLogEntry> = wallet
 			.tx_log_iter()
@@ -813,7 +929,7 @@ where
 		for tx in &txs {
 			for o in &tx.output_commits {
 				let commit = format!("{}", util::to_hex(&o.0));
-				change_outputs.insert(commit, 1);
+				change_outputs.insert(commit);
 			}
 		}
 	}
@@ -825,112 +941,127 @@ where
 	let mut eligible = wallet
 		.iter()
 		.filter(|out| {
-			if out.commit.is_some() && change_outputs.contains_key(out.commit.as_ref().unwrap()) {
-				out.root_key_id == *parent_key_id
-					&& out.eligible_to_spend(current_height, change_output_minimum_confirmations)
-			} else {
-				out.root_key_id == *parent_key_id
-					&& out.eligible_to_spend(current_height, minimum_confirmations)
+			if out.root_key_id != *parent_key_id {
+				return false;
+			}
+			match outputs {
+				Some(outputs) => {
+					// selected outputs case
+					if let Some(commit) = out.commit.as_ref() {
+						return outputs.contains(commit);
+					} else {
+						return false;
+					}
+				}
+				None => {
+					// all outputs case exclude change
+					let is_change = if let Some(commit) = out.commit.as_ref() {
+						change_outputs.contains(commit)
+					} else {
+						false
+					};
+
+					let confirmations = if is_change {
+						change_output_minimum_confirmations
+					} else {
+						minimum_confirmations
+					};
+					return out.eligible_to_spend(current_height, confirmations);
+				}
 			}
 		})
 		.collect::<Vec<OutputData>>();
 
-	match outputs {
-		// User specify outputs to use. It is caller responsibility to make sure that amount is enough.
-		// we are not adding more outputs to satisfy amount.
-		Some(outputs) => {
-			eligible = eligible
-				.into_iter()
-				.filter(|out| {
-					if out.commit.is_some() {
-						let commit_str = out.commit.clone().unwrap();
-						outputs.contains(&commit_str)
-					} else {
-						false
-					}
-				})
-				.collect::<Vec<OutputData>>();
-		}
-		None => (),
-	}
-
-	let max_available = eligible.len();
-
 	// sort eligible outputs by increasing value
 	eligible.sort_by_key(|out| out.value);
 
-	// use a sliding window to identify potential sets of possible outputs to spend
-	// Case of amount > total amount of max_outputs(500):
-	// The limit exists because by default, we always select as many inputs as
-	// possible in a transaction, to reduce both the Output set and the fees.
-	// But that only makes sense up to a point, hence the limit to avoid being too
-	// greedy. But if max_outputs(500) is actually not enough to cover the whole
-	// amount, the wallet should allow going over it to satisfy what the user
-	// wants to send. So the wallet considers max_outputs more of a soft limit.
-	if eligible.len() > max_outputs {
-		if max_outputs > 0 {
-			for window in eligible.windows(max_outputs) {
-				let windowed_eligibles = window.to_vec();
-				if let Some(outputs) = select_from(amount, select_all, windowed_eligibles) {
-					return (max_available, outputs);
+	let total_eligible = eligible.len();
+
+	let mut optimal_outputs_num: i32 = optimal_outputs_num as i32;
+
+	let mut min_outputs_num = min_outputs_num.unwrap_or(0);
+	if select_all {
+		optimal_outputs_num = max_outputs as i32;
+		min_outputs_num = std::cmp::min(total_eligible, max_outputs);
+	}
+
+	// Implemention of real sliding window algo, 1 pass, no overhead for max_outputs 500 outputs.
+	let mut i1 = 0;
+	let mut amount_sum: u64 = 0;
+
+	while i1 < total_eligible {
+		amount_sum += eligible[i1].value;
+		i1 += 1;
+		if amount_sum >= amount && i1 >= min_outputs_num {
+			break;
+		}
+	}
+
+	let mut best_idx0 = 0;
+	let mut best_len = i1;
+	let mut best_amount: u64 = amount_sum;
+
+	for i0 in 0..total_eligible {
+		if amount_sum >= amount {
+			debug_assert!(i0 < i1);
+			// solution is found. checking if it is a best
+			let outputs_num: i32 = (i1 - i0) as i32;
+			if outputs_num as usize >= min_outputs_num {
+				let this_diff = outputs_num - optimal_outputs_num;
+				let best_diff = best_len as i32 - optimal_outputs_num;
+
+				let choose_new_solution = if best_len > max_outputs {
+					outputs_num < best_len as i32
+				} else if this_diff >= 0 {
+					// For positive (extra inputs) prefer solution with smaller difference. 0 is ideal number
+					this_diff < best_diff || best_diff < 0
+				} else {
+					// For negative, take existing positive, or bigger negative
+					best_diff < 0 && this_diff > best_diff
+				};
+
+				if choose_new_solution {
+					best_idx0 = i0;
+					best_len = outputs_num as usize;
+					best_amount = amount_sum;
+
+					if this_diff == 0 {
+						break; // it is possible best solution
+					}
 				}
 			}
-		}
-		// Not exist in any window of which total amount >= amount.
-		// Then take coins from the smallest one up to the total amount of selected
-		// coins = the amount.
-		if let Some(outputs) = select_from(amount, false, eligible.clone()) {
-			debug!(
-				"Extending maximum number of outputs. {} outputs selected.",
-				outputs.len()
-			);
-			return (max_available, outputs);
-		}
-	} else if let Some(outputs) = select_from(amount, select_all, eligible.clone()) {
-		return (max_available, outputs);
-	}
 
-	// we failed to find a suitable set of outputs to spend,
-	// so return the largest amount we can so we can provide guidance on what is
-	// possible
-	eligible.reverse();
-	(
-		max_available,
-		eligible.iter().take(max_outputs).cloned().collect(),
-	)
-}
+			amount_sum -= eligible[i0].value;
 
-fn select_from(amount: u64, select_all: bool, outputs: Vec<OutputData>) -> Option<Vec<OutputData>> {
-	let total = outputs.iter().fold(0, |acc, x| acc + x.value);
-	if total >= amount {
-		if select_all {
-			Some(outputs.to_vec())
+			while i1 < total_eligible && (amount_sum < amount || i1 - i0 < min_outputs_num as usize)
+			{
+				amount_sum += eligible[i1].value;
+				i1 += 1;
+			}
 		} else {
-			let mut selected_amount = 0;
-			Some(
-				outputs
-					.iter()
-					.take_while(|out| {
-						let res = selected_amount < amount;
-						selected_amount += out.value;
-						res
-					})
-					.cloned()
-					.collect(),
-			)
+			if amount_sum > best_amount {
+				best_idx0 = i0;
+				best_len = i1 - i0;
+				best_amount = amount_sum;
+			}
+			if i1 >= total_eligible {
+				break;
+			}
 		}
-	} else {
-		None
 	}
+
+	eligible[best_idx0..best_idx0 + best_len].to_vec()
 }
 
-/// Repopulates output in the slate's tranacstion
+/// Repopulates output in the slate's transaction
 /// with outputs from the stored context
 /// change outputs and tx log entry
 /// Remove the explicitly stored excess
+/// Note, this method is expecting to use for compact slates only
 pub fn repopulate_tx<'a, T: ?Sized, C, K>(
 	wallet: &mut T,
 	keychain_mask: Option<&SecretKey>,
+	tx_session: &Option<RefCell<TxSession>>,
 	slate: &mut Slate,
 	context: &Context,
 	update_fee: bool,
@@ -964,32 +1095,57 @@ where
 	)?;
 
 	let mut parts = vec![];
-	let inputs_data: HashMap<Identifier, u64> = context
-		.get_inputs()
-		.iter()
-		.map(|(id, _, value)| (id.clone(), value.clone()))
-		.collect();
 
-	wallet.iter().for_each(|out| {
-		if let Some(value) = inputs_data.get(&out.key_id) {
-			if out.is_coinbase {
-				parts.push(build::coinbase_input(*value, out.key_id.clone()));
-			} else {
-				parts.push(build::input(*value, out.key_id.clone()));
+	for (id, mmr, amount) in context.get_inputs() {
+		let out = wallet.get(&id, &mmr)?;
+		if amount != out.value {
+			return Err(Error::GenericError(format!(
+				"Internal error. Output value {} doesn't match expected {} for {} {:?}",
+				out.value, amount, id, mmr
+			)));
+		}
+		if out.is_coinbase {
+			parts.push(build::coinbase_input(out.value, out.key_id.clone()));
+		} else {
+			parts.push(build::input(out.value, out.key_id.clone()));
+		}
+	}
+
+	for (id, mmr, amount) in context.get_outputs() {
+		match tx_session {
+			Some(ts_ses) => {
+				// Outputs are expected to exist in the session
+				debug_assert!(wallet.get(&id, &mmr).is_err());
+
+				if let Some(out) = ts_ses
+					.borrow()
+					.get_outputs()
+					.iter()
+					.find(|out| out.key_id == id)
+				{
+					if amount != out.value {
+						return Err(Error::GenericError(format!(
+							"Internal error. Output value {} doesn't match expected {} for {} {:?}",
+							out.value, amount, id, mmr
+						)));
+					}
+					parts.push(build::output(out.value, out.key_id.clone()));
+				}
+			}
+			None => {
+				if let Ok(out) = wallet.get(&id, &mmr) {
+					if amount != out.value {
+						return Err(Error::GenericError(format!(
+							"Internal error. Output value {} doesn't match expected {} for {} {:?}",
+							out.value, amount, id, mmr
+						)));
+					}
+					parts.push(build::output(out.value, out.key_id.clone()));
+				}
 			}
 		}
-	});
+	}
 
-	let output_data: HashMap<Identifier, u64> = context
-		.get_outputs()
-		.iter()
-		.map(|(id, _, value)| (id.clone(), value.clone()))
-		.collect();
-	wallet.iter().for_each(|out| {
-		if let Some(value) = output_data.get(&out.key_id) {
-			parts.push(build::output(*value, out.key_id.clone()));
-		}
-	});
 	slate.add_transaction_elements(&keychain, &ProofBuilder::new(&keychain), parts)?;
 	// restore the original offset
 	slate.tx_or_err_mut()?.offset = slate.offset.clone();

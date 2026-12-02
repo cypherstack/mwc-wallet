@@ -14,6 +14,7 @@
 
 //! Generic implementation of owner API functions
 
+use std::cell::RefCell;
 use uuid::Uuid;
 
 use crate::mwc_core::core::hash::Hashed;
@@ -34,13 +35,15 @@ use crate::mwc_util::secp::Signature;
 use crate::internal::{keys, scan, selection, tx, updater};
 use crate::slate::{PaymentInfo, Slate};
 use crate::types::{
-	AcctPathMapping, Context, NodeClient, OutputData, TxLogEntry, WalletBackend, WalletInfo,
-	FLAG_NEW_WALLET,
+	AcctPathMapping, Context, NodeClient, OutputData, TxLogEntry, TxSession, WalletBackend,
+	WalletInfo, FLAG_NEW_WALLET,
 };
 use crate::Error;
+#[cfg(feature = "grin_proof")]
+use crate::PaymentProof;
 use crate::{
 	wallet_lock, BuiltOutput, InitTxArgs, IssueInvoiceTxArgs, NodeHeightResult,
-	OutputCommitMapping, OwnershipProof, OwnershipProofValidation, PaymentProof, PubKeySignature,
+	OutputCommitMapping, OwnershipProof, OwnershipProofValidation, PubKeySignature,
 	RetrieveTxQueryArgs, ScannedBlockInfo, TxLogEntryType, ViewWallet, WalletInst,
 	WalletLCProvider,
 };
@@ -61,7 +64,6 @@ use std::sync::mpsc::Sender;
 use std::sync::Arc;
 
 const USER_MESSAGE_MAX_LEN: usize = 1000; // We can keep messages as long as we need unless the slate will be too large to operate. 1000 symbols should be enough to keep everybody happy
-use crate::proof::crypto;
 use crate::proof::proofaddress;
 use crate::proof::proofaddress::ProvableAddress;
 use mwc_wallet_util::mwc_core::core::Committed;
@@ -155,17 +157,17 @@ where
 }
 
 /// Refresh outputs/tx states of the wallet. Resync with a blockchain data
-pub fn perform_refresh_from_node<'a, L, C, K>(
-	wallet_inst: Arc<Mutex<Box<dyn WalletInst<'a, L, C, K>>>>,
+pub fn perform_refresh_from_node<'a, T: ?Sized, C, K>(
+	wallet: &mut T,
 	keychain_mask: Option<&SecretKey>,
 	status_send_channel: &Option<Sender<StatusMessage>>,
 ) -> Result<bool, Error>
 where
-	L: WalletLCProvider<'a, C, K>,
+	T: WalletBackend<'a, C, K>,
 	C: NodeClient + 'a,
 	K: Keychain + 'a,
 {
-	let validated = update_wallet_state(wallet_inst.clone(), keychain_mask, status_send_channel)?;
+	let validated = update_wallet_state(wallet, keychain_mask, status_send_channel)?;
 
 	Ok(validated)
 }
@@ -184,13 +186,13 @@ where
 	C: NodeClient + 'a,
 	K: Keychain + 'a,
 {
+	wallet_lock!(wallet_inst, w);
+
 	let mut validated = false;
 	if refresh_from_node {
-		validated =
-			perform_refresh_from_node(wallet_inst.clone(), keychain_mask, status_send_channel)?;
+		validated = perform_refresh_from_node(&mut **w, keychain_mask, status_send_channel)?;
 	}
 
-	wallet_lock!(wallet_inst, w);
 	let parent_key_id = w.parent_key_id();
 
 	let mut tx: Option<TxLogEntry> = None;
@@ -203,6 +205,7 @@ where
 			None,
 			Some(&parent_key_id),
 			false,
+			None,
 			None,
 			None,
 		)?;
@@ -235,19 +238,20 @@ pub fn retrieve_txs<'a, L, C, K>(
 	tx_id: Option<u32>,
 	tx_slate_id: Option<Uuid>,
 	query_args: Option<RetrieveTxQueryArgs>,
+	show_last_four_days: Option<bool>,
 ) -> Result<(bool, Vec<TxLogEntry>), Error>
 where
 	L: WalletLCProvider<'a, C, K>,
 	C: NodeClient + 'a,
 	K: Keychain + 'a,
 {
+	wallet_lock!(wallet_inst, w);
+
 	let mut validated = false;
 	if refresh_from_node {
-		validated =
-			perform_refresh_from_node(wallet_inst.clone(), keychain_mask, status_send_channel)?;
+		validated = perform_refresh_from_node(&mut **w, keychain_mask, status_send_channel)?;
 	}
 
-	wallet_lock!(wallet_inst, w);
 	let parent_key_id = w.parent_key_id();
 	let txs = updater::retrieve_txs(
 		&mut **w,
@@ -259,6 +263,7 @@ where
 		false,
 		None,
 		None,
+		show_last_four_days,
 	)?;
 
 	Ok((validated, txs))
@@ -277,19 +282,20 @@ where
 	C: NodeClient + 'a,
 	K: Keychain + 'a,
 {
+	wallet_lock!(wallet_inst, w);
+
 	let mut validated = false;
 	if refresh_from_node {
-		validated =
-			perform_refresh_from_node(wallet_inst.clone(), keychain_mask, status_send_channel)?;
+		validated = perform_refresh_from_node(&mut **w, keychain_mask, status_send_channel)?;
 	}
 
-	wallet_lock!(wallet_inst, w);
 	let parent_key_id = w.parent_key_id();
 	let wallet_info = updater::retrieve_info(&mut **w, &parent_key_id, minimum_confirmations)?;
 	Ok((validated, wallet_info))
 }
 
 /// Retrieve payment proof
+#[cfg(feature = "grin_proof")]
 pub fn retrieve_payment_proof<'a, L, C, K>(
 	wallet_inst: Arc<Mutex<Box<dyn WalletInst<'a, L, C, K>>>>,
 	keychain_mask: Option<&SecretKey>,
@@ -308,18 +314,14 @@ where
 			"Transaction ID or Slate UUID must be specified".to_owned(),
 		));
 	}
-	if refresh_from_node {
-		update_wallet_state(wallet_inst.clone(), keychain_mask, status_send_channel)?
-	} else {
-		false
-	};
 	let txs = retrieve_txs(
-		wallet_inst.clone(),
+		wallet_inst,
 		keychain_mask,
 		status_send_channel,
 		refresh_from_node,
 		tx_id,
 		tx_slate_id,
+		None,
 		None,
 	)?;
 	if txs.1.len() != 1 {
@@ -392,7 +394,7 @@ where
 {
 	if id.is_none() && tx_slate_id.is_none() {
 		return Err(Error::PaymentProofRetrieval(
-			"Transaction ID must be specified".into(),
+			"Transaction ID or Slate UUID must be specified".into(),
 		));
 	}
 	wallet_lock!(wallet_inst, w);
@@ -405,6 +407,7 @@ where
 		None,
 		Some(&parent_key_id),
 		false,
+		None,
 		None,
 		None,
 	)
@@ -438,6 +441,7 @@ where
 pub fn init_send_tx<'a, T: ?Sized, C, K>(
 	w: &mut T,
 	keychain_mask: Option<&SecretKey>,
+	tx_session: &Option<RefCell<TxSession>>,
 	args: &InitTxArgs,
 	use_test_rng: bool,
 	routputs: usize, // Number of resulting outputs. Normally it is 1
@@ -529,6 +533,7 @@ where
 			keychain_mask,
 			&mut slate,
 			&args.min_fee,
+			None,
 			args.minimum_confirmations,
 			args.max_outputs as usize,
 			args.num_change_outputs as usize,
@@ -581,17 +586,57 @@ where
 
 	// mwc713 payment proof support.
 	context.input_commits = slate.tx_or_err()?.inputs_committed();
-
-	for output in slate.tx_or_err()?.outputs() {
-		context.output_commits.push(output.commitment());
-	}
+	context.output_commits = slate
+		.tx_or_err()?
+		.outputs()
+		.iter()
+		.map(|o| o.commitment())
+		.collect();
 
 	// Save the aggsig context in our DB for when we
 	// recieve the transaction back
-	{
-		let mut batch = w.batch(keychain_mask)?;
-		batch.save_private_context(slate.id.as_bytes(), 0, &context)?;
-		batch.commit()?;
+	let mut t = TxLogEntry::new(parent_key_id.clone(), TxLogEntryType::TxSent, 0);
+	t.tx_slate_id = Some(slate.id);
+	t.fee = Some(context.fee);
+	t.ttl_cutoff_height = slate.ttl_cutoff_height.clone();
+	if t.ttl_cutoff_height == Some(0) {
+		t.ttl_cutoff_height = None;
+	}
+	t.address = args.address.clone();
+	t.kernel_lookup_min_height = Some(slate.height);
+
+	t.num_inputs = 0;
+	t.input_commits = vec![];
+	t.amount_debited = slate.amount;
+
+	// write the output representing our change
+	t.num_outputs = 0;
+	t.output_commits = vec![];
+	t.amount_credited = 0;
+
+	match tx_session {
+		Some(tx_ses) => {
+			let mut tx_ses = tx_ses.borrow_mut();
+			tx_ses.set_context_participant(context, 0);
+			tx_ses.set_tx_log_entry(t);
+		}
+		None => {
+			let mut batch = w.batch(keychain_mask)?;
+
+			// We need to create transaction now, so user can cancel transaction and delete the context that we are saving below
+			// If it is late lock - it is needed for sure.
+			// If not late lock - still better to create because we don't want to have stale context in any case
+
+			// Note, this transaction will be overwritten with more details at lock_tx_content.
+			// This record for cancellation
+
+			let log_id = batch.next_tx_log_id(&parent_key_id)?;
+			t.id = log_id;
+			batch.save_tx_log_entry(t, &parent_key_id)?;
+
+			batch.save_private_context(slate.id.as_bytes(), 0, &context)?;
+			batch.commit()?;
+		}
 	}
 
 	Ok(slate)
@@ -601,6 +646,7 @@ where
 pub fn issue_invoice_tx<'a, T: ?Sized, C, K>(
 	w: &mut T,
 	keychain_mask: Option<&SecretKey>,
+	tx_session: &Option<RefCell<TxSession>>,
 	args: &IssueInvoiceTxArgs,
 	use_test_rng: bool,
 	num_outputs: usize, // Number of outputs for this transaction. Normally it is 1
@@ -636,6 +682,7 @@ where
 	let context = tx::add_output_to_slate(
 		&mut *w,
 		keychain_mask,
+		tx_session,
 		&mut slate,
 		chain_tip,
 		args.address.clone(),
@@ -651,14 +698,59 @@ where
 
 	// Save the aggsig context in our DB for when we
 	// recieve the transaction back
-	{
-		let mut batch = w.batch(keychain_mask)?;
-		// Participant id is 0 for mwc713 compatibility
-		batch.save_private_context(slate.id.as_bytes(), 0, &context)?;
-		batch.commit()?;
+	match tx_session {
+		Some(tx_ses) => {
+			tx_ses.borrow_mut().set_context_participant(context, 0);
+		}
+		None => {
+			let mut batch = w.batch(keychain_mask)?;
+			// Participant id is 0 for mwc713 compatibility
+			batch.save_private_context(slate.id.as_bytes(), 0, &context)?;
+			batch.commit()?;
+		}
 	}
 
 	Ok(slate)
+}
+
+/// Generate Floonet fouset Invoce slate
+pub fn generate_invoice_slate<'a, T: ?Sized, C, K>(
+	w: &mut T,
+	keychain_mask: Option<&SecretKey>,
+	amount: u64,
+	tx_session: &Option<RefCell<TxSession>>,
+) -> Result<(Slate, Context), Error>
+where
+	T: WalletBackend<'a, C, K>,
+	C: NodeClient + 'a,
+	K: Keychain + 'a,
+{
+	if global::is_mainnet() {
+		return Err(Error::FaucetRequestInvalidNetwork);
+	}
+
+	let parent_key_id = w.parent_key_id();
+
+	let mut slate = tx::new_tx_slate(&mut *w, amount, 2, false, None, false)?;
+	let chain_tip = slate.height; // it is fresh slate, height is a tip
+	let context = tx::add_output_to_slate(
+		&mut *w,
+		keychain_mask,
+		tx_session,
+		&mut slate,
+		chain_tip,
+		None,
+		None,
+		None,
+		&parent_key_id,
+		0,
+		None,
+		true,
+		false,
+		1,
+	)?;
+
+	Ok((slate, context))
 }
 
 /// Receive an invoice tx, essentially adding inputs to whatever
@@ -667,6 +759,7 @@ where
 pub fn process_invoice_tx<'a, T: ?Sized, C, K>(
 	w: &mut T,
 	keychain_mask: Option<&SecretKey>,
+	tx_session: &Option<RefCell<TxSession>>,
 	slate: &Slate,
 	args: &InitTxArgs,
 	use_test_rng: bool,
@@ -700,6 +793,7 @@ where
 		use_test_rng,
 		None,
 		None,
+		None,
 	)?;
 	for t in &tx {
 		if t.tx_type == TxLogEntryType::TxSent {
@@ -729,13 +823,22 @@ where
 	}
 
 	// if self sending, make sure to store 'initiator' keys
-	let context_res = w.get_private_context(keychain_mask, slate.id.as_bytes(), 0); // See issue_invoice_tx for sender (self)
+	let context_res = match tx_session {
+		Some(tx) => tx
+			.borrow()
+			.get_context_participant()
+			.clone()
+			.ok_or(Error::Backend("Context doesn't exist".into()))
+			.map(|(context, _id)| context),
+		None => w.get_private_context(keychain_mask, slate.id.as_bytes(), 0), // See issue_invoice_tx for sender (self)
+	};
 
 	let mut context = tx::add_inputs_to_slate(
 		&mut *w,
 		keychain_mask,
 		&mut ret_slate,
 		&args.min_fee,
+		None,
 		args.minimum_confirmations,
 		args.max_outputs as usize,
 		args.num_change_outputs as usize,
@@ -769,8 +872,7 @@ where
 
 		// needs to be stored as we're removing sig data for return trip. this needs to be present
 		// when locking transaction context and updating tx log with excess later
-		context.calculated_excess =
-			Some(ret_slate.calc_excess(keychain.secp(), Some(&keychain), height)?);
+		context.calculated_excess = Some(ret_slate.calc_excess(keychain.secp())?);
 
 		// if self-sending, merge contexts
 		if let Ok(c) = context_res {
@@ -789,6 +891,7 @@ where
 		selection::repopulate_tx(
 			&mut *w,
 			keychain_mask,
+			tx_session,
 			&mut ret_slate,
 			&context,
 			false,
@@ -796,13 +899,27 @@ where
 		)?;
 	}
 
+	// Updating context with inputs/outputs  Will need that for slate validation
+	context.input_commits = ret_slate.tx_or_err()?.inputs_committed();
+	context.output_commits = ret_slate
+		.tx_or_err()?
+		.outputs()
+		.iter()
+		.map(|o| o.commitment())
+		.collect();
+
 	// Save the aggsig context in our DB for when we
 	// recieve the transaction back
-	{
-		let mut batch = w.batch(keychain_mask)?;
-		// Participant id 1 for mwc713 compatibility
-		batch.save_private_context(ret_slate.id.as_bytes(), 1, &context)?;
-		batch.commit()?;
+	match tx_session {
+		Some(tx) => {
+			tx.borrow_mut().set_context_participant(context, 1);
+		}
+		None => {
+			let mut batch = w.batch(keychain_mask)?;
+			// Participant id 1 for mwc713 compatibility
+			batch.save_private_context(ret_slate.id.as_bytes(), 1, &context)?;
+			batch.commit()?;
+		}
 	}
 
 	Ok(ret_slate)
@@ -812,6 +929,7 @@ where
 pub fn tx_lock_outputs<'a, T: ?Sized, C, K>(
 	w: &mut T,
 	keychain_mask: Option<&SecretKey>,
+	tx_session: &Option<RefCell<TxSession>>,
 	slate: &Slate,
 	address: Option<String>,
 	participant_id: usize,
@@ -822,7 +940,24 @@ where
 	C: NodeClient + 'a,
 	K: Keychain + 'a,
 {
-	let context = w.get_private_context(keychain_mask, slate.id.as_bytes(), participant_id)?;
+	let context = match tx_session {
+		Some(tx) => {
+			tx.borrow()
+				.get_context_participant()
+				.clone()
+				.ok_or(Error::TransactionWasFinalizedOrCancelled(format!(
+					"{}",
+					slate.id
+				)))?
+				.0
+		}
+		None => w
+			.get_private_context(keychain_mask, slate.id.as_bytes(), participant_id)
+			.map_err(|_| Error::TransactionWasFinalizedOrCancelled(format!("{}", slate.id)))?,
+	};
+
+	context.validate_slate(slate)?;
+
 	let mut excess_override = None;
 
 	let mut sl = slate.clone();
@@ -831,6 +966,7 @@ where
 		selection::repopulate_tx(
 			&mut *w,
 			keychain_mask,
+			tx_session,
 			&mut sl,
 			&context,
 			true,
@@ -847,6 +983,7 @@ where
 	selection::lock_tx_context(
 		&mut *w,
 		keychain_mask,
+		tx_session,
 		&sl,
 		height,
 		&context,
@@ -857,12 +994,15 @@ where
 
 /// Finalize slate
 /// Context needed for mwc713 proof of sending funds through mwcmqs
+/// Note: do_proof will be used if proof data exist. It is needed to disable proof if it is not needed (MWCMQS case). Specify true if you don't know
 pub fn finalize_tx<'a, T: ?Sized, C, K>(
 	w: &mut T,
 	keychain_mask: Option<&SecretKey>,
+	tx_session: &Option<RefCell<TxSession>>,
 	slate: &Slate,
 	refresh_from_node: bool,
 	use_test_rng: bool,
+	do_proof: bool,
 ) -> Result<(Slate, Context), Error>
 where
 	T: WalletBackend<'a, C, K>,
@@ -872,7 +1012,24 @@ where
 	let mut sl = slate.clone();
 	sl.height = w.w2n_client().get_chain_tip()?.0;
 	check_ttl(w, &sl, refresh_from_node)?;
-	let mut context = w.get_private_context(keychain_mask, sl.id.as_bytes(), 0)?;
+	let mut context = match tx_session {
+		Some(tx) => {
+			tx.borrow()
+				.get_context_participant()
+				.clone()
+				.ok_or(Error::TransactionWasFinalizedOrCancelled(format!(
+					"{}",
+					sl.id
+				)))?
+				.0
+		}
+		None => w
+			.get_private_context(keychain_mask, sl.id.as_bytes(), 0)
+			.map_err(|_| Error::TransactionWasFinalizedOrCancelled(format!("{}", sl.id)))?,
+	};
+
+	context.validate_slate(slate)?;
+
 	let keychain = w.keychain(keychain_mask)?;
 	let parent_key_id = context.parent_key_id.clone();
 
@@ -892,9 +1049,9 @@ where
 		let temp_context = selection::build_send_tx(
 			w,
 			&keychain,
-			keychain_mask,
 			&mut temp_sl,
 			&args.min_fee,
+			Some(context.fee),
 			args.minimum_confirmations,
 			args.max_outputs as usize,
 			args.num_change_outputs as usize,
@@ -916,14 +1073,25 @@ where
 		context.output_ids = temp_context.output_ids;
 
 		// Store the updated context
-		{
-			let mut batch = w.batch(keychain_mask)?;
-			batch.save_private_context(sl.id.as_bytes(), 0, &context)?;
-			batch.commit()?;
+		match tx_session {
+			Some(tx) => tx.borrow_mut().set_context_participant(context.clone(), 0),
+			None => {
+				let mut batch = w.batch(keychain_mask)?;
+				batch.save_private_context(sl.id.as_bytes(), 0, &context)?;
+				batch.commit()?;
+			}
 		}
 
 		// Now do the actual locking
-		tx_lock_outputs(w, keychain_mask, &sl, args.address, 0, use_test_rng)?;
+		tx_lock_outputs(
+			w,
+			keychain_mask,
+			tx_session,
+			&sl,
+			args.address,
+			0,
+			use_test_rng,
+		)?;
 	}
 
 	if slate.compact_slate {
@@ -933,6 +1101,7 @@ where
 		selection::repopulate_tx(
 			&mut *w,
 			keychain_mask,
+			tx_session,
 			&mut sl,
 			&context,
 			true,
@@ -941,27 +1110,41 @@ where
 	}
 
 	tx::complete_tx(&mut *w, keychain_mask, &mut sl, 0, &context)?;
-	tx::verify_slate_payment_proof(&mut *w, keychain_mask, &context, &sl)?;
-	tx::update_stored_tx(&mut *w, keychain_mask, &context, &sl, false)?;
-	tx::update_message(&mut *w, keychain_mask, &sl)?;
-	{
-		let mut batch = w.batch(keychain_mask)?;
-		batch.delete_private_context(sl.id.as_bytes(), 0)?;
-		batch.commit()?;
+	tx::verify_slate_payment_proof(&mut *w, keychain_mask, &context, &sl, use_test_rng)?;
+	tx::update_stored_tx(
+		&mut *w,
+		keychain_mask,
+		tx_session,
+		#[cfg(feature = "grin_proof")]
+		&context,
+		&sl,
+		false,
+	)?;
+	tx::update_message(&mut *w, keychain_mask, tx_session, &sl)?;
+	match tx_session {
+		Some(tx) => tx.borrow_mut().clear_context_participant(),
+		None => {
+			let mut batch = w.batch(keychain_mask)?;
+			batch.delete_private_context(sl.id.as_bytes(), 0)?;
+			batch.commit()?;
+		}
 	}
 
 	// If Proof available, we can store it at that point
 	if let Some(mut proof) = pop_proof_for_slate(&slate.id) {
-		proof.amount = context.amount;
-		proof.fee = context.fee;
-		for input in &context.input_commits {
-			proof.inputs.push(input.clone());
-		}
-		for output in &context.output_commits {
-			proof.outputs.push(output.clone());
-		}
+		// Have special flag for proofs because of MQS. In MQS proof can be saved for any transaction. If we don't want the proof, we are not saving it
+		if do_proof {
+			proof.amount = context.amount;
+			proof.fee = context.fee;
+			for input in &context.input_commits {
+				proof.inputs.push(input.clone());
+			}
+			for output in &context.output_commits {
+				proof.outputs.push(output.clone());
+			}
 
-		proof.store_tx_proof(w.get_data_file_dir(), &slate.id.to_string())?;
+			proof.store_tx_proof(w.get_data_file_dir(), &slate.id.to_string())?;
+		}
 	};
 
 	Ok((sl, context))
@@ -980,12 +1163,12 @@ where
 	C: NodeClient + 'a,
 	K: Keychain + 'a,
 {
-	if !perform_refresh_from_node(wallet_inst.clone(), keychain_mask, status_send_channel)? {
+	wallet_lock!(wallet_inst, w);
+	if !perform_refresh_from_node(&mut **w, keychain_mask, status_send_channel)? {
 		return Err(Error::TransactionCancellationError(
 			"Can't contact running MWC node. Not Cancelling.",
 		))?;
 	}
-	wallet_lock!(wallet_inst, w);
 	let parent_key_id = w.parent_key_id();
 	tx::cancel_tx(&mut **w, keychain_mask, &parent_key_id, tx_id, tx_slate_id)
 }
@@ -1058,10 +1241,9 @@ where
 		return Err(Error::RewindHash(msg));
 	}
 
-	let tip = {
-		wallet_lock!(wallet_inst, w);
-		w.w2n_client().get_chain_tip()?
-	};
+	wallet_lock!(wallet_inst, w);
+
+	let tip = w.w2n_client().get_chain_tip()?;
 
 	let start_height = match start_height {
 		Some(h) => h,
@@ -1069,7 +1251,7 @@ where
 	};
 
 	let info = scan::scan_rewind_hash(
-		wallet_inst,
+		&mut **w,
 		rewind_hash,
 		start_height,
 		tip.0,
@@ -1094,17 +1276,13 @@ where
 	C: NodeClient + 'a,
 	K: Keychain + 'a,
 {
-	{
-		wallet_lock!(wallet_inst, w);
-		w.w2n_client().reset_cache();
-	}
+	wallet_lock!(wallet_inst, w);
+
+	w.w2n_client().reset_cache();
 
 	// Checking from what point we should start scanning
-	let (tip_height, tip_hash, last_scanned_block, has_reorg) = get_last_detect_last_scanned_block(
-		wallet_inst.clone(),
-		keychain_mask,
-		status_send_channel,
-	)?;
+	let (tip_height, tip_hash, last_scanned_block, has_reorg) =
+		get_last_detect_last_scanned_block(&mut **w, keychain_mask, status_send_channel)?;
 
 	if tip_height == 0 {
 		return Err(Error::NodeNotReady)?;
@@ -1130,8 +1308,6 @@ where
 	let mut blocks: Vec<ScannedBlockInfo> =
 		vec![ScannedBlockInfo::new(tip_height, tip_hash.clone())];
 	{
-		wallet_lock!(wallet_inst, w);
-
 		let mut step = 4;
 		while blocks.last().unwrap().height.saturating_sub(step) > start_height {
 			let h = blocks.last().unwrap().height.saturating_sub(step);
@@ -1143,7 +1319,7 @@ where
 	}
 
 	scan::scan(
-		wallet_inst.clone(),
+		&mut **w,
 		keychain_mask,
 		delete_unconfirmed,
 		start_height,
@@ -1153,7 +1329,6 @@ where
 		do_full_outputs_refresh,
 	)?;
 
-	wallet_lock!(wallet_inst, w);
 	let mut batch = w.batch(keychain_mask)?;
 	batch.save_last_scanned_blocks(start_height, &blocks)?;
 	batch.commit()?;
@@ -1240,6 +1415,13 @@ where
 	for output in w.iter() {
 		write_info(format!("{:?}", output), file.as_mut(), status_send_channel);
 	}
+	for output in w.archive_iter() {
+		write_info(
+			format!("Archived  {:?}", output),
+			file.as_mut(),
+			status_send_channel,
+		);
+	}
 
 	write_info(
 		String::from("Wallet Transactions:"),
@@ -1251,20 +1433,53 @@ where
 		// Checking if Slate is available
 		if let Some(uuid) = tx_log.tx_slate_id {
 			let uuid_str = uuid.to_string();
-			match w.get_stored_tx_by_uuid(&uuid_str) {
+			match w.get_stored_tx_by_uuid(&uuid_str, false) {
 				Ok(t) => {
 					write_info(
-						format!("   Slate for {}: {:?}", uuid_str, t),
+						format!("tx for {}: {:?}   Transaction: {:?}", uuid_str, tx_log, t),
 						file.as_mut(),
 						status_send_channel,
 					);
 				}
 				Err(_) => write_info(
-					format!("   Slate for {} not found", uuid_str),
+					format!("tx for {}: {:?}    Slate not found", uuid_str, tx_log),
 					file.as_mut(),
 					status_send_channel,
 				),
 			}
+		}
+	}
+
+	for tx_log in w.tx_log_archive_iter() {
+		// Checking if Slate is available
+		if let Some(uuid) = tx_log.tx_slate_id {
+			let uuid_str = uuid.to_string();
+			match w.get_stored_tx_by_uuid(&uuid_str, true) {
+				Ok(t) => {
+					write_info(
+						format!(
+							"Archived tx for {}: {:?}   Transaction: {:?}",
+							uuid_str, tx_log, t
+						),
+						file.as_mut(),
+						status_send_channel,
+					);
+				}
+				Err(_) => write_info(
+					format!(
+						"Archived tx for {}: {:?}    Slate not found",
+						uuid_str, tx_log
+					),
+					file.as_mut(),
+					status_send_channel,
+				),
+			}
+		} else {
+			write_info(
+				format!("Archived tx {:?}", tx_log),
+				file.as_mut(),
+				status_send_channel,
+			);
 		}
 	}
 
@@ -1282,21 +1497,19 @@ where
 // Result: (tip_height: u64, tip_hash:String, first_block_to_scan_from: ScannedBlockInfo, is_reorg: bool)
 // is_reorg true if new need go back by the chain to perform scanning
 // Note: In case of error return tip 0!!!
-fn get_last_detect_last_scanned_block<'a, L, C, K>(
-	wallet_inst: Arc<Mutex<Box<dyn WalletInst<'a, L, C, K>>>>,
+fn get_last_detect_last_scanned_block<'a, T: ?Sized, C, K>(
+	wallet: &mut T,
 	keychain_mask: Option<&SecretKey>,
 	status_send_channel: &Option<Sender<StatusMessage>>,
 ) -> Result<(u64, String, ScannedBlockInfo, bool), Error>
 where
-	L: WalletLCProvider<'a, C, K>,
+	T: WalletBackend<'a, C, K>,
 	C: NodeClient + 'a,
 	K: Keychain + 'a,
 {
-	wallet_lock!(wallet_inst, w);
-
 	// Wallet update logic doesn't handle truncating of the blockchain. That happen when node in sync or in reorg-sync
 	// In this case better to inform user and do nothing. Sync is useless in any case.
-	let (tip_height, tip_hash, _) = match w.w2n_client().get_chain_tip() {
+	let (tip_height, tip_hash, _) = match wallet.w2n_client().get_chain_tip() {
 		Ok(t) => t,
 		Err(_) => {
 			if let Some(ref s) = status_send_channel {
@@ -1311,7 +1524,7 @@ where
 	let mut neeed_init_last_scaned = false;
 	{
 		// Checking if keychain mask correct. Issue that sometimes update_wallet_state doesn't need it and it is a security problem
-		let mut batch = w.batch(keychain_mask)?;
+		let mut batch = wallet.batch(keychain_mask)?;
 		if batch.load_flag(FLAG_NEW_WALLET, true)? {
 			neeed_init_last_scaned = true;
 		}
@@ -1321,17 +1534,26 @@ where
 	if neeed_init_last_scaned {
 		// Let's still scan for last 100 blocks. That might be a mining wallet like tests has.
 		if tip_height > 100 {
-			let header = w.w2n_client().get_header_info(tip_height - 100)?;
+			// let's find commit's/txs min heights
+			let mut max_height = tip_height - 100;
+			for output in wallet.iter() {
+				let h = output.height.saturating_sub(100);
+				if h < max_height {
+					max_height = h;
+				}
+			}
+
+			let header = wallet.w2n_client().get_header_info(max_height)?;
 			let blocks: Vec<ScannedBlockInfo> =
 				vec![ScannedBlockInfo::new(header.height, header.hash)];
 
-			let mut batch = w.batch(keychain_mask)?;
+			let mut batch = wallet.batch(keychain_mask)?;
 			batch.save_last_scanned_blocks(header.height, &blocks)?;
 			batch.commit()?;
 		}
 	}
 
-	let blocks = w.last_scanned_blocks()?;
+	let blocks = wallet.last_scanned_blocks()?;
 
 	// If the server height is less than our confirmed height, don't apply
 	// these changes as the chain is syncing, incorrect or forking
@@ -1355,7 +1577,7 @@ where
 		if bl.height > tip_height {
 			continue; // Possible because of the parch (switch from branches)
 		}
-		if let Ok(hdr_info) = w.w2n_client().get_header_info(bl.height) {
+		if let Ok(hdr_info) = wallet.w2n_client().get_header_info(bl.height) {
 			if hdr_info.hash == bl.hash {
 				last_scanned_block = bl;
 				break;
@@ -1369,30 +1591,26 @@ where
 }
 
 /// Experimental, wrap the entire definition of how a wallet's state is updated
-pub fn update_wallet_state<'a, L, C, K>(
-	wallet_inst: Arc<Mutex<Box<dyn WalletInst<'a, L, C, K>>>>,
+pub fn update_wallet_state<'a, T: ?Sized, C, K>(
+	wallet: &mut T,
 	keychain_mask: Option<&SecretKey>,
 	status_send_channel: &Option<Sender<StatusMessage>>,
 ) -> Result<bool, Error>
 where
-	L: WalletLCProvider<'a, C, K>,
+	T: WalletBackend<'a, C, K>,
 	C: NodeClient + 'a,
 	K: Keychain + 'a,
 {
 	// Checking from what point we should start scanning
-	let (tip_height, tip_hash, last_scanned_block, has_reorg) = get_last_detect_last_scanned_block(
-		wallet_inst.clone(),
-		keychain_mask,
-		status_send_channel,
-	)?;
+	let (tip_height, tip_hash, last_scanned_block, has_reorg) =
+		get_last_detect_last_scanned_block(wallet, keychain_mask, status_send_channel)?;
 
 	if tip_height == 0 {
 		return Ok(false);
 	}
 
 	if has_reorg {
-		wallet_lock!(wallet_inst, w);
-		w.w2n_client().reset_cache(); // let's reset cach to be safe
+		wallet.w2n_client().reset_cache(); // let's reset cach to be safe
 
 		info!(
 			"Wallet update will do full outputs checking because since last update reorg happend"
@@ -1423,13 +1641,11 @@ where
 	let mut blocks: Vec<ScannedBlockInfo> =
 		vec![ScannedBlockInfo::new(tip_height, tip_hash.clone())];
 	{
-		wallet_lock!(wallet_inst, w);
-
 		let mut step = 4;
 
 		while blocks.last().unwrap().height.saturating_sub(step) > last_scanned_block.height {
 			let h = blocks.last().unwrap().height.saturating_sub(step);
-			let hdr = w.w2n_client().get_header_info(h)?;
+			let hdr = wallet.w2n_client().get_header_info(h)?;
 			blocks.push(ScannedBlockInfo::new(h, hdr.hash));
 			step *= 2;
 		}
@@ -1437,7 +1653,7 @@ where
 	}
 
 	scan::scan(
-		wallet_inst.clone(),
+		wallet,
 		keychain_mask,
 		false,
 		last_scanned_block.height,
@@ -1450,13 +1666,11 @@ where
 	// Note: retry logic, if tip was changed, is not needed, Problem that for busy wallet, like miner it could take a while.
 	// Try to make optional, goes through the code and found that for all branches it is not critical.
 	{
-		wallet_lock!(wallet_inst, w);
-
 		// checking if node is online
-		if w.w2n_client().get_chain_tip().is_ok() {
+		if wallet.w2n_client().get_chain_tip().is_ok() {
 			// Since we are still online, we can save the scan status
 			{
-				let mut batch = w.batch(keychain_mask)?;
+				let mut batch = wallet.batch(keychain_mask)?;
 				batch.save_last_scanned_blocks(last_scanned_block.height, &blocks)?;
 				batch.commit()?;
 			}
@@ -1495,6 +1709,7 @@ where
 
 /// Verify/validate arbitrary payment proof
 /// Returns (whether this wallet is the sender, whether this wallet is the recipient)
+#[cfg(feature = "grin_proof")]
 pub fn verify_payment_proof<'a, L, C, K>(
 	wallet_inst: Arc<Mutex<Box<dyn WalletInst<'a, L, C, K>>>>,
 	keychain_mask: Option<&SecretKey>,
@@ -1830,8 +2045,10 @@ where
 	C: NodeClient + 'a,
 	K: Keychain + 'a,
 {
+	wallet_lock!(wallet_inst, w);
+
 	scan::self_spend_particular_output(
-		wallet_inst,
+		&mut **w,
 		keychain_mask,
 		output.value,
 		output.commit.unwrap(),
@@ -1856,7 +2073,7 @@ where
 {
 	let k = w.keychain(keychain_mask)?;
 
-	let key_id = keys::next_available_key(&mut *w, keychain_mask, None)?;
+	let key_id = keys::next_available_key(&mut *w, None)?;
 
 	let blind = k.derive_key(amount, &key_id, SwitchCommitmentType::Regular)?;
 	let commit = k.secp().commit(amount, blind.clone())?;

@@ -14,43 +14,71 @@
 //! Test an integrity output creation. Check if we can sing this commit.
 //! At mwc-walllet there is a test for validation. It will use printed results form this test
 //!
+#[cfg(feature = "libp2p")]
 #[macro_use]
 extern crate log;
 extern crate mwc_wallet_controller as wallet;
 extern crate mwc_wallet_impls as impls;
 
+#[cfg(feature = "libp2p")]
 use mwc_wallet_util::mwc_core as core;
+#[cfg(feature = "libp2p")]
 use mwc_wallet_util::mwc_core::global;
 
+#[cfg(feature = "libp2p")]
 use impls::test_framework::{self, LocalWalletClient};
+#[cfg(feature = "libp2p")]
 use mwc_wallet_libwallet as libwallet;
+#[cfg(feature = "libp2p")]
 use std::thread;
+#[cfg(feature = "libp2p")]
 use std::time::Duration;
 
+#[cfg(feature = "libp2p")]
 use mwc_libp2p::PeerId;
+#[cfg(feature = "libp2p")]
 use mwc_wallet_util::mwc_util as util;
 
 #[macro_use]
 mod common;
+#[cfg(feature = "libp2p")]
 use common::{clean_output_dir, create_wallet_proxy, setup};
+#[cfg(feature = "libp2p")]
 use mwc_libp2p::identity::Keypair;
+#[cfg(feature = "libp2p")]
 use mwc_wallet_libwallet::internal::updater;
-use mwc_wallet_libwallet::{owner, TxLogEntryType};
+#[cfg(feature = "libp2p")]
+use mwc_wallet_libwallet::{owner, wallet_lock_test, TxLogEntryType};
+#[cfg(feature = "libp2p")]
 use mwc_wallet_util::mwc_core::core::hash::Hash;
-use mwc_wallet_util::mwc_core::core::{KernelFeatures, TxKernel};
+#[cfg(feature = "libp2p")]
+use mwc_wallet_util::mwc_core::core::{KernelFeatures, Transaction, TxKernel};
+#[cfg(feature = "libp2p")]
 use mwc_wallet_util::mwc_core::libtx::aggsig;
+#[cfg(feature = "libp2p")]
 use mwc_wallet_util::mwc_p2p::libp2p_connection;
-use mwc_wallet_util::mwc_util::secp;
+#[cfg(feature = "libp2p")]
 use mwc_wallet_util::mwc_util::secp::pedersen::Commitment;
+#[cfg(feature = "libp2p")]
 use mwc_wallet_util::mwc_util::secp::Message;
+#[cfg(feature = "libp2p")]
+use mwc_wallet_util::mwc_util::{secp, Mutex};
+#[cfg(feature = "libp2p")]
 use std::collections::HashMap;
+#[cfg(feature = "libp2p")]
 use std::convert::TryInto;
+#[cfg(feature = "libp2p")]
+use std::ops::DerefMut;
+#[cfg(feature = "libp2p")]
+use std::sync::Arc;
 
 /// self send impl
-fn integrity_kernel_impl(test_dir: &'static str) -> Result<(), wallet::Error> {
+#[cfg(feature = "libp2p")]
+fn integrity_kernel_impl(test_dir: &str) -> Result<(), wallet::Error> {
 	// Create a new proxy to simulate server and wallet responses
 	global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
-	let mut wallet_proxy = create_wallet_proxy(test_dir);
+	let tx_pool: Arc<Mutex<Vec<Transaction>>> = Arc::new(Mutex::new(Vec::new()));
+	let mut wallet_proxy = create_wallet_proxy(test_dir.into(), tx_pool.clone());
 	let chain = wallet_proxy.chain.clone();
 
 	// Create a new wallet test client, and set its queues to communicate with the
@@ -79,8 +107,18 @@ fn integrity_kernel_impl(test_dir: &'static str) -> Result<(), wallet::Error> {
 	let reward = core::consensus::MWC_FIRST_GROUP_REWARD;
 
 	// 4 is a lock height for coinbase. We want 2 mining rewards to spend.
-	let _ = test_framework::award_blocks_to_wallet(&chain, wallet1.clone(), mask1, 5, false);
-	let _ = owner::perform_refresh_from_node(wallet1.clone(), mask1, &None)?;
+	let _ = test_framework::award_blocks_to_wallet(
+		&chain,
+		wallet1.clone(),
+		mask1,
+		5,
+		false,
+		tx_pool.lock().deref_mut(),
+	);
+	{
+		wallet_lock_test!(wallet1, w1);
+		let _ = owner::perform_refresh_from_node(&mut **w1, mask1, &None)?;
+	}
 
 	// Check wallet 1 contents are as expected
 	wallet::controller::owner_single_use(Some(wallet1.clone()), mask1, None, |api, m| {
@@ -148,8 +186,18 @@ fn integrity_kernel_impl(test_dir: &'static str) -> Result<(), wallet::Error> {
 	assert_eq!(integral_balance[0].1, false);
 
 	// Mine a block, the transaction should be confirmed
-	let _ = test_framework::award_blocks_to_wallet(&chain, wallet1.clone(), mask1, 1, false);
-	let _ = owner::perform_refresh_from_node(wallet1.clone(), mask1, &None)?;
+	let _ = test_framework::award_blocks_to_wallet(
+		&chain,
+		wallet1.clone(),
+		mask1,
+		1,
+		false,
+		tx_pool.lock().deref_mut(),
+	);
+	{
+		wallet_lock_test!(wallet1, w1);
+		let _ = owner::perform_refresh_from_node(&mut **w1, mask1, &None)?;
+	}
 
 	let (account, outputs, _height, integral_balance) =
 		libwallet::owner_libp2p::get_integral_balance(wallet1.clone(), mask1)?;
@@ -160,8 +208,29 @@ fn integrity_kernel_impl(test_dir: &'static str) -> Result<(), wallet::Error> {
 	assert_eq!(integral_balance[0].1, false); // Now should be confirmed...
 	assert_eq!(integral_balance[0].0.expiration_height, 1446 + 3);
 
-	let _ = test_framework::award_blocks_to_wallet(&chain, wallet1.clone(), mask1, 2, false);
-	let _ = owner::perform_refresh_from_node(wallet1.clone(), mask1, &None)?;
+	let _ = test_framework::award_blocks_to_wallet(
+		&chain,
+		wallet1.clone(),
+		mask1,
+		2,
+		false,
+		tx_pool.lock().deref_mut(),
+	);
+	{
+		wallet_lock_test!(wallet1, w1);
+		let _ = owner::perform_refresh_from_node(&mut **w1, mask1, &None)?;
+	}
+
+	// apply posted transaction
+	let _ = test_framework::award_blocks_to_wallet(
+		&chain,
+		wallet1.clone(),
+		mask1,
+		1,
+		false,
+		tx_pool.lock().deref_mut(),
+	);
+
 	let (account, outputs, _height, integral_balance) =
 		libwallet::owner_libp2p::get_integral_balance(wallet1.clone(), mask1)?;
 	assert!(account.is_some());
@@ -193,8 +262,28 @@ fn integrity_kernel_impl(test_dir: &'static str) -> Result<(), wallet::Error> {
 	);
 
 	// Mine a block, the second transaction should be confirmed
-	let _ = test_framework::award_blocks_to_wallet(&chain, wallet1.clone(), mask1, 3, false);
-	let _ = owner::perform_refresh_from_node(wallet1.clone(), mask1, &None)?;
+	let _ = test_framework::award_blocks_to_wallet(
+		&chain,
+		wallet1.clone(),
+		mask1,
+		3,
+		false,
+		tx_pool.lock().deref_mut(),
+	);
+	{
+		wallet_lock_test!(wallet1, w1);
+		let _ = owner::perform_refresh_from_node(&mut **w1, mask1, &None)?;
+	}
+
+	// apply posted transaction
+	let _ = test_framework::award_blocks_to_wallet(
+		&chain,
+		wallet1.clone(),
+		mask1,
+		1,
+		false,
+		tx_pool.lock().deref_mut(),
+	);
 
 	let (account, outputs, _height, integral_balance) =
 		libwallet::owner_libp2p::get_integral_balance(wallet1.clone(), mask1)?;
@@ -211,8 +300,9 @@ fn integrity_kernel_impl(test_dir: &'static str) -> Result<(), wallet::Error> {
 	// Let's verify if Integrity context match the Tx Kernels.
 	let txs = {
 		wallet_inst!(wallet1, w);
-		let mut txs =
-			updater::retrieve_txs(&mut **w, mask1, None, None, None, None, false, None, None)?;
+		let mut txs = updater::retrieve_txs(
+			&mut **w, mask1, None, None, None, None, false, None, None, None,
+		)?;
 
 		txs.retain(|t| t.tx_type == TxLogEntryType::TxSent);
 		txs
@@ -334,6 +424,7 @@ fn integrity_kernel_impl(test_dir: &'static str) -> Result<(), wallet::Error> {
 }
 
 #[test]
+#[cfg(feature = "libp2p")]
 fn wallet_integrity_kernel() {
 	let test_dir = "test_output/integrity_kernel";
 	setup(test_dir);

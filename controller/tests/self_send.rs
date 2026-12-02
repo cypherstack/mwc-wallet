@@ -20,6 +20,9 @@ extern crate mwc_wallet_impls as impls;
 
 use mwc_wallet_util::mwc_core as core;
 use mwc_wallet_util::mwc_core::global;
+use std::cell::RefCell;
+use std::ops::DerefMut;
+use std::sync::Arc;
 
 use impls::test_framework::{self, LocalWalletClient};
 use libwallet::InitTxArgs;
@@ -31,12 +34,17 @@ use std::time::Duration;
 #[macro_use]
 mod common;
 use common::{clean_output_dir, create_wallet_proxy, setup};
+use mwc_wallet_libwallet::types::TxSession;
+use mwc_wallet_libwallet::wallet_lock;
+use mwc_wallet_util::mwc_core::core::Transaction;
+use mwc_wallet_util::mwc_util::Mutex;
 
 /// self send impl
-fn self_send_test_impl(test_dir: &'static str) -> Result<(), wallet::Error> {
+fn self_send_test_impl(test_dir: &str, use_sessions: bool) -> Result<(), wallet::Error> {
 	// Create a new proxy to simulate server and wallet responses
 	global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
-	let mut wallet_proxy = create_wallet_proxy(test_dir);
+	let tx_pool: Arc<Mutex<Vec<Transaction>>> = Arc::new(Mutex::new(Vec::new()));
+	let mut wallet_proxy = create_wallet_proxy(test_dir.into(), tx_pool.clone());
 	let chain = wallet_proxy.chain.clone();
 	let stopper = wallet_proxy.running.clone();
 
@@ -78,8 +86,14 @@ fn self_send_test_impl(test_dir: &'static str) -> Result<(), wallet::Error> {
 		w.set_parent_key_id_by_name("mining")?;
 	}
 	let mut bh = 10u64;
-	let _ =
-		test_framework::award_blocks_to_wallet(&chain, wallet1.clone(), mask1, bh as usize, false);
+	let _ = test_framework::award_blocks_to_wallet(
+		&chain,
+		wallet1.clone(),
+		mask1,
+		bh as usize,
+		false,
+		tx_pool.lock().deref_mut(),
+	);
 
 	// Should have 5 in account1 (5 spendable), 5 in account (2 spendable)
 	wallet::controller::owner_single_use(Some(wallet1.clone()), mask1, None, |api, m| {
@@ -97,20 +111,68 @@ fn self_send_test_impl(test_dir: &'static str) -> Result<(), wallet::Error> {
 			selection_strategy_is_use_all: true,
 			..Default::default()
 		};
-		let mut slate = api.init_send_tx(m, &args, 1)?;
-		api.tx_lock_outputs(m, &slate, None, 0)?;
+
+		// Using sessions for this test
+		let (sender_tx_sessions, receiver_tx_sessions) = if use_sessions {
+			(
+				Some(RefCell::new(TxSession::new())),
+				Some(RefCell::new(TxSession::new())),
+			)
+		} else {
+			(None, None)
+		};
+
+		let mut slate = api.init_send_tx(m, &sender_tx_sessions, &args, 1)?;
+		api.tx_lock_outputs(m, &sender_tx_sessions, &slate, None, 0)?;
 		// Send directly to self
 		wallet::controller::foreign_single_use(wallet1.clone(), mask1_i.clone(), |api| {
-			slate = api.receive_tx(&slate, None, &Some("listener".to_string()), None)?;
+			slate = api.receive_tx(
+				&receiver_tx_sessions,
+				&slate,
+				None,
+				&Some("listener".to_string()),
+				None,
+			)?;
 			Ok(())
 		})?;
-		slate = api.finalize_tx(m, &slate)?;
+		slate = api.finalize_tx(m, &sender_tx_sessions, &slate)?;
 		api.post_tx(m, slate.tx_or_err()?, false)?; // mines a block
-		bh += 1;
+
+		if use_sessions {
+			debug_assert!(sender_tx_sessions
+				.as_ref()
+				.unwrap()
+				.borrow()
+				.get_context_participant()
+				.is_none());
+			debug_assert!(receiver_tx_sessions
+				.as_ref()
+				.unwrap()
+				.borrow()
+				.get_context_participant()
+				.is_none());
+
+			wallet_lock!(api.wallet_inst, w);
+			sender_tx_sessions
+				.unwrap()
+				.borrow_mut()
+				.save_tx_data(&mut **w, m, &slate.id)?;
+			receiver_tx_sessions
+				.unwrap()
+				.borrow_mut()
+				.save_tx_data(&mut **w, m, &slate.id)?;
+		}
 		Ok(())
 	})?;
 
-	let _ = test_framework::award_blocks_to_wallet(&chain, wallet1.clone(), mask1, 3, false);
+	let _ = test_framework::award_blocks_to_wallet(
+		&chain,
+		wallet1.clone(),
+		mask1,
+		3,
+		false,
+		tx_pool.lock().deref_mut(),
+	);
 	bh += 3;
 
 	// Check total in mining account
@@ -142,10 +204,20 @@ fn self_send_test_impl(test_dir: &'static str) -> Result<(), wallet::Error> {
 }
 
 #[test]
-fn wallet_self_send() {
-	let test_dir = "test_output/self_send";
+fn wallet_self_send_no_sessions() {
+	let test_dir = "test_output/self_send_nonses";
 	setup(test_dir);
-	if let Err(e) = self_send_test_impl(test_dir) {
+	if let Err(e) = self_send_test_impl(test_dir, false) {
+		panic!("Libwallet Error: {}", e);
+	}
+	clean_output_dir(test_dir);
+}
+
+#[test]
+fn wallet_self_send_with_sessions() {
+	let test_dir = "test_output/self_send_ses";
+	setup(test_dir);
+	if let Err(e) = self_send_test_impl(test_dir, true) {
 		panic!("Libwallet Error: {}", e);
 	}
 	clean_output_dir(test_dir);

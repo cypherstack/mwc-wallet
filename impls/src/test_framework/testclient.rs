@@ -38,7 +38,9 @@ use crate::util::secp::key::SecretKey;
 use crate::util::secp::pedersen;
 use crate::util::secp::pedersen::Commitment;
 use crate::util::{Mutex, ToHex};
+use mwc_wallet_libwallet::types::TxSession;
 use serde_json;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -87,6 +89,9 @@ where
 	pub rx: Receiver<WalletProxyMessage>,
 	/// queue control
 	pub running: Arc<AtomicBool>,
+
+	// transaction pool
+	tx_pool: Arc<Mutex<Vec<Transaction>>>,
 }
 
 impl<'a, L, C, K> WalletProxy<'a, L, C, K>
@@ -96,7 +101,7 @@ where
 	K: Keychain + 'a,
 {
 	/// Create a new client that will communicate with the given mwc node
-	pub fn new(chain_dir: &str) -> Self {
+	pub fn new(chain_dir: String, tx_pool: Arc<Mutex<Vec<Transaction>>>) -> Self {
 		set_local_chain_type(ChainTypes::AutomatedTesting);
 		let genesis_block = pow::mine_genesis_block().unwrap();
 		let dir_name = format!("{}/.mwc", chain_dir);
@@ -110,12 +115,13 @@ where
 		.unwrap();
 		let (tx, rx) = channel();
 		WalletProxy {
-			chain_dir: chain_dir.to_owned(),
+			chain_dir: chain_dir,
 			chain: Arc::new(c),
 			tx: tx,
 			rx: rx,
 			wallets: HashMap::new(),
 			running: Arc::new(AtomicBool::new(false)),
+			tx_pool,
 		}
 	}
 
@@ -186,18 +192,11 @@ where
 
 	/// post transaction to the chain (and mine it, taking the reward)
 	fn post_tx(&mut self, m: WalletProxyMessage) -> Result<WalletProxyMessage, libwallet::Error> {
-		let dest_wallet = self.wallets.get_mut(&m.sender_id).unwrap().1.clone();
-		let dest_wallet_mask = self.wallets.get_mut(&m.sender_id).unwrap().2.clone();
 		let tx: Transaction = serde_json::from_str(&m.body).map_err(|e| {
 			libwallet::Error::ClientCallback(format!("Error parsing Transaction, {}", e))
 		})?;
 
-		super::award_block_to_wallet(
-			&self.chain,
-			&[tx],
-			dest_wallet,
-			(&dest_wallet_mask).as_ref(),
-		)?;
+		self.tx_pool.lock().push(tx);
 
 		Ok(WalletProxyMessage {
 			sender_id: "node".to_owned(),
@@ -227,9 +226,11 @@ where
 			let w = w_lock.lc_provider()?.wallet_inst()?;
 			let mask = wallet.2.clone();
 			// receive tx
-			match foreign::receive_tx(
+			let tx_session = Some(RefCell::new(TxSession::new()));
+			let slate = match foreign::receive_tx(
 				&mut **w,
 				(&mask).as_ref(),
+				&tx_session,
 				&slate.to_slate(false)?,
 				Some(String::from(m.dest.clone())),
 				None,
@@ -248,7 +249,18 @@ where
 					})
 				}
 				Ok((s, _context)) => s,
-			}
+			};
+			debug_assert!(tx_session
+				.as_ref()
+				.unwrap()
+				.borrow()
+				.get_context_participant()
+				.is_none());
+			tx_session
+				.unwrap()
+				.borrow_mut()
+				.save_tx_data(&mut **w, (&mask).as_ref(), &slate.id)?;
+			slate
 		};
 
 		Ok(WalletProxyMessage {
@@ -789,6 +801,7 @@ impl NodeClient for LocalWalletClient {
 	fn get_libp2p_messages(&self) -> Result<Libp2pMessages, libwallet::Error> {
 		Ok(Libp2pMessages {
 			current_time: chrono::Utc::now().timestamp(),
+			#[cfg(feature = "libp2p")]
 			libp2p_messages: vec![],
 		})
 	}

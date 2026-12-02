@@ -19,10 +19,10 @@ use crate::mwc_core::core::Output;
 use crate::mwc_core::libtx::secp_ser;
 use crate::mwc_keychain::{BlindingFactor, Identifier};
 use crate::mwc_util::secp::pedersen;
-use crate::proof::proofaddress;
 use crate::proof::proofaddress::ProvableAddress;
 use crate::slate_versions::SlateVersion;
 use crate::types::OutputData;
+use std::collections::HashSet;
 
 use chrono::prelude::*;
 
@@ -113,10 +113,7 @@ pub struct InitTxArgs {
 	#[serde(default)]
 	pub ttl_blocks: Option<u64>,
 	/// If set, require a payment proof for the particular recipient
-	#[serde(
-		serialize_with = "proofaddress::option_as_string",
-		deserialize_with = "proofaddress::option_proof_address_from_string"
-	)]
+	#[serde(serialize_with = "ProvableAddress::serialize_option_as_string")]
 	#[serde(default)]
 	pub payment_proof_recipient_address: Option<ProvableAddress>,
 	/// address of another party to store in tx history.
@@ -143,9 +140,10 @@ pub struct InitTxArgs {
 	#[serde(default)]
 	pub send_args: Option<InitTxSendArgs>,
 	/// Selected outputs. If none, will use all outputs
-	pub outputs: Option<Vec<String>>, // outputs to include into the transaction
+	pub outputs: Option<HashSet<String>>, // outputs to include into the transaction
 	/// Slatepack recipient. If defined will send as a slatepack. Otherwise as not encrypted. Will be ignored for MQS
 	/// ProvableAddress has to be tor (DalekPublicKey) address
+	#[serde(serialize_with = "ProvableAddress::serialize_option_as_string")]
 	pub slatepack_recipient: Option<ProvableAddress>,
 	/// if flagged, create the transaction as late-locked, i.e. don't select actual
 	/// inputs until just before finalization. This feature make sense for files and slatepacks,
@@ -259,6 +257,7 @@ pub struct IssueInvoiceTxArgs {
 	pub address: Option<String>,
 	/// Slatepack recipient. If defined will send as a slatepack. Otherwise as not encrypted. Will be ignored for MQS
 	/// ProvableAddress has to be tor (DalekPublicKey) address
+	#[serde(default)]
 	pub slatepack_recipient: Option<ProvableAddress>,
 }
 
@@ -449,6 +448,7 @@ pub struct VersionInfo {
 }
 
 /// Packaged Payment Proof
+#[cfg(feature = "grin_proof")]
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct PaymentProof {
 	/// Amount

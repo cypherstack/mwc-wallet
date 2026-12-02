@@ -14,6 +14,8 @@
 // limitations under the License.
 
 //! JSON-RPC Stub generation for the Owner API
+
+use std::cell::RefCell;
 use uuid::Uuid;
 
 use crate::config::{MQSConfig, TorConfig, WalletConfig};
@@ -24,9 +26,13 @@ use crate::keychain::{Identifier, Keychain};
 use crate::libwallet::slate_versions::v3::TransactionV3;
 use crate::libwallet::{
 	AcctPathMapping, Amount, BuiltOutput, Error, InitTxArgs, IssueInvoiceTxArgs, NodeClient,
-	NodeHeightResult, OutputCommitMapping, PaymentProof, Slate, SlatePurpose, SlateVersion,
-	StatusMessage, TxLogEntry, VersionedSlate, ViewWallet, WalletInfo, WalletLCProvider,
+	NodeHeightResult, OutputCommitMapping, Slate, SlatePurpose, SlateVersion, StatusMessage,
+	TxLogEntry, VersionedSlate, ViewWallet, WalletInfo, WalletLCProvider,
 };
+
+#[cfg(feature = "grin_proof")]
+use crate::libwallet::PaymentProof;
+
 use crate::types::{SlatepackInfo, TxLogEntryAPI};
 use crate::util;
 use crate::util::logger::LoggingConfig;
@@ -34,9 +40,11 @@ use crate::util::secp::key::{PublicKey, SecretKey};
 use crate::util::secp::pedersen;
 use crate::util::{static_secp_instance, ZeroingString};
 use crate::{ECDHPubkey, Owner, Token};
-use easy_jsonrpc_mw;
+use easy_jsonrpc_mwc;
 use ed25519_dalek::PublicKey as DalekPublicKey;
-use libwallet::RetrieveTxQueryArgs;
+use libwallet::proof::tx_proof::VerifyProofResult;
+use libwallet::types::TxSession;
+use libwallet::{wallet_lock, RetrieveTxQueryArgs, TxProof};
 use mwc_wallet_libwallet::proof::proofaddress::ProvableAddress;
 use rand::thread_rng;
 use std::convert::TryFrom;
@@ -47,7 +55,7 @@ use std::time::Duration;
 /// See [`init_secure_api`](#tymethod.init_secure_api) for details of secret derivation
 /// and encryption.
 
-#[easy_jsonrpc_mw::rpc]
+#[easy_jsonrpc_mwc::rpc]
 pub trait OwnerRpcV3 {
 	/**
 	Networked version of [Owner::accounts](struct.Owner.html#method.accounts).
@@ -189,7 +197,7 @@ pub trait OwnerRpcV3 {
 				"is_coinbase": true,
 				"key_id": "0300000000000000000000000000000000",
 				"lock_height": "4",
-				"mmr_index": null,
+				"mmr_index": "1",
 				"n_child": 0,
 				"root_key_id": "0200000000000000000000000000000000",
 				"status": "Unspent",
@@ -205,7 +213,66 @@ pub trait OwnerRpcV3 {
 				"is_coinbase": true,
 				"key_id": "0300000000000000000000000100000000",
 				"lock_height": "5",
-				"mmr_index": null,
+				"mmr_index": "2",
+				"n_child": 1,
+				"root_key_id": "0200000000000000000000000000000000",
+				"status": "Unspent",
+				"tx_log_entry": 1,
+				"value": "2380952380"
+			  }
+			}
+		  ]
+		]
+	  }
+	}
+	# "#
+	# , true, 2, false, false, false, false, true);
+	#
+	# mwc_wallet_api::doctest_helper_json_rpc_owner_assert_response!(
+	# r#"
+	{
+		"jsonrpc": "2.0",
+		"method": "retrieve_outputs",
+		"params": {
+			"token": "d202964900000000d302964900000000d402964900000000d502964900000000"
+		},
+		"id": 1
+	}
+	# "#
+	# ,
+	# r#"
+	{
+	  "id": 1,
+	  "jsonrpc": "2.0",
+	  "result": {
+		"Ok": [
+		  true,
+		  [
+			{
+			  "commit": "0910c1752100733bae49e877286835aab76d5856ef8139b6c6e3f51798aa461b03",
+			  "output": {
+				"commit": "0910c1752100733bae49e877286835aab76d5856ef8139b6c6e3f51798aa461b03",
+				"height": "1",
+				"is_coinbase": true,
+				"key_id": "0300000000000000000000000000000000",
+				"lock_height": "4",
+				"mmr_index": "1",
+				"n_child": 0,
+				"root_key_id": "0200000000000000000000000000000000",
+				"status": "Unspent",
+				"tx_log_entry": 0,
+				"value": "2380952380"
+			  }
+			},
+			{
+			  "commit": "098778ce2243fa34e5876c8cb7f6dbbbd6a5649c1561973a807a6811941c12363c",
+			  "output": {
+				"commit": "098778ce2243fa34e5876c8cb7f6dbbbd6a5649c1561973a807a6811941c12363c",
+				"height": "2",
+				"is_coinbase": true,
+				"key_id": "0300000000000000000000000100000000",
+				"lock_height": "5",
+				"mmr_index": "2",
 				"n_child": 1,
 				"root_key_id": "0200000000000000000000000000000000",
 				"status": "Unspent",
@@ -225,8 +292,8 @@ pub trait OwnerRpcV3 {
 	fn retrieve_outputs(
 		&self,
 		token: Token,
-		include_spent: bool,
-		refresh_from_node: bool,
+		include_spent: Option<bool>,
+		refresh_from_node: Option<bool>,
 		tx_id: Option<u32>,
 	) -> Result<(bool, Vec<OutputCommitMapping>), Error>;
 
@@ -236,91 +303,169 @@ pub trait OwnerRpcV3 {
 	# Json rpc example
 
 	```
-		# mwc_wallet_api::doctest_helper_json_rpc_owner_assert_response!(
-		# r#"
-		{
-			"jsonrpc": "2.0",
-			"method": "retrieve_txs",
-			"params": {
-				"token": "d202964900000000d302964900000000d402964900000000d502964900000000",
-				"refresh_from_node": true,
-				"tx_id": null,
-				"tx_slate_id": null
+	# mwc_wallet_api::doctest_helper_json_rpc_owner_assert_response!(
+	# r#"
+	{
+		"jsonrpc": "2.0",
+		"method": "retrieve_txs",
+		"params": {
+			"token": "d202964900000000d302964900000000d402964900000000d502964900000000",
+			"refresh_from_node": true,
+			"tx_id": null,
+			"tx_slate_id": null,
+			"show_last_four_days": true
+		},
+		"id": 1
+	}
+	# "#
+	# ,
+	# r#"
+	{
+	  "id": 1,
+	  "jsonrpc": "2.0",
+	  "result": {
+		"Ok": [
+		  true,
+		  [
+			{
+			  "address": null,
+			  "amount_credited": "2380952380",
+			  "amount_debited": "0",
+			  "confirmation_ts": "2019-01-15T16:01:26Z",
+			  "confirmed": true,
+			  "creation_ts": "2019-01-15T16:01:26Z",
+			  "fee": null,
+			  "id": 0,
+			  "input_commits": [],
+			  "kernel_excess": "099beea8f814120ac8c559027e55cb26986ae40e279e3093a7d4a52d827a23f0e7",
+			  "kernel_lookup_min_height": 1,
+			  "kernel_offset": null,
+			  "messages": null,
+			  "num_inputs": 0,
+			  "num_outputs": 1,
+			  "output_commits": [
+				"0910c1752100733bae49e877286835aab76d5856ef8139b6c6e3f51798aa461b03"
+			  ],
+			  "output_height": 1,
+			  "parent_key_id": "0200000000000000000000000000000000",
+			  "reverted_after": null,
+			  "stored_tx": null,
+			  "ttl_cutoff_height": null,
+			  "tx_slate_id": null,
+			  "tx_type": "ConfirmedCoinbase"
 			},
-			"id": 1
-		}
-		# "#
-		# ,
-		# r#"
-		{
-		  "id": 1,
-		  "jsonrpc": "2.0",
-		  "result": {
-			"Ok": [
-			  true,
-			  [
-				{
-				  "address": null,
-				  "amount_credited": "2380952380",
-				  "amount_debited": "0",
-				  "confirmation_ts": "2019-01-15T16:01:26Z",
-				  "confirmed": true,
-				  "creation_ts": "2019-01-15T16:01:26Z",
-				  "fee": null,
-				  "id": 0,
-				  "input_commits": [],
-				  "kernel_excess": "099beea8f814120ac8c559027e55cb26986ae40e279e3093a7d4a52d827a23f0e7",
-				  "kernel_offset": null,
-				  "kernel_lookup_min_height": 1,
-				  "messages": null,
-				  "num_inputs": 0,
-				  "num_outputs": 1,
-				  "output_commits": [
-					"0910c1752100733bae49e877286835aab76d5856ef8139b6c6e3f51798aa461b03"
-				  ],
-				  "output_height": 1,
-				  "parent_key_id": "0200000000000000000000000000000000",
-				  "payment_proof": null,
-				  "reverted_after": null,
-				  "stored_tx": null,
-				  "ttl_cutoff_height": null,
-				  "tx_slate_id": null,
-				  "reverted_after": null,
-				  "tx_type": "ConfirmedCoinbase"
-				},
-				{
-				  "address": null,
-				  "amount_credited": "2380952380",
-				  "amount_debited": "0",
-				  "confirmation_ts": "2019-01-15T16:01:26Z",
-				  "confirmed": true,
-				  "creation_ts": "2019-01-15T16:01:26Z",
-				  "fee": null,
-				  "id": 1,
-				  "input_commits": [],
-				  "kernel_excess": "09f7677adc7caf8bb44a4ee27d27dfe9ffa1010847a18b182bbb7100bb02f9259e",
-				  "kernel_offset": null,
-				  "kernel_lookup_min_height": 2,
-				  "messages": null,
-				  "num_inputs": 0,
-				  "num_outputs": 1,
-				  "output_commits": [
-					"098778ce2243fa34e5876c8cb7f6dbbbd6a5649c1561973a807a6811941c12363c"
-				  ],
-				  "output_height": 2,
-				  "parent_key_id": "0200000000000000000000000000000000",
-				  "payment_proof": null,
-				  "reverted_after": null,
-				  "stored_tx": null,
-				  "ttl_cutoff_height": null,
-				  "reverted_after": null,
-				  "tx_slate_id": null,
-				  "tx_type": "ConfirmedCoinbase"
-				}
-			  ]
-			]
-		  }
-		}
+			{
+			  "address": null,
+			  "amount_credited": "2380952380",
+			  "amount_debited": "0",
+			  "confirmation_ts": "2019-01-15T16:01:26Z",
+			  "confirmed": true,
+			  "creation_ts": "2019-01-15T16:01:26Z",
+			  "fee": null,
+			  "id": 1,
+			  "input_commits": [],
+			  "kernel_excess": "09f7677adc7caf8bb44a4ee27d27dfe9ffa1010847a18b182bbb7100bb02f9259e",
+			  "kernel_lookup_min_height": 2,
+			  "kernel_offset": null,
+			  "messages": null,
+			  "num_inputs": 0,
+			  "num_outputs": 1,
+			  "output_commits": [
+				"098778ce2243fa34e5876c8cb7f6dbbbd6a5649c1561973a807a6811941c12363c"
+			  ],
+			  "output_height": 2,
+			  "parent_key_id": "0200000000000000000000000000000000",
+			  "reverted_after": null,
+			  "stored_tx": null,
+			  "ttl_cutoff_height": null,
+			  "tx_slate_id": null,
+			  "tx_type": "ConfirmedCoinbase"
+			}
+		  ]
+		]
+	  }
+	}
+	# "#
+	# , true, 2, false, false, false, false, true);
+	#
+	# mwc_wallet_api::doctest_helper_json_rpc_owner_assert_response!(
+	# r#"
+	{
+		"jsonrpc": "2.0",
+		"method": "retrieve_txs",
+		"params": {
+			"token": "d202964900000000d302964900000000d402964900000000d502964900000000"
+		},
+		"id": 1
+	}
+	# "#
+	# ,
+	# r#"
+	{
+	  "id": 1,
+	  "jsonrpc": "2.0",
+	  "result": {
+		"Ok": [
+		  true,
+		  [
+			{
+			  "address": null,
+			  "amount_credited": "2380952380",
+			  "amount_debited": "0",
+			  "confirmation_ts": "2019-01-15T16:01:26Z",
+			  "confirmed": true,
+			  "creation_ts": "2019-01-15T16:01:26Z",
+			  "fee": null,
+			  "id": 0,
+			  "input_commits": [],
+			  "kernel_excess": "099beea8f814120ac8c559027e55cb26986ae40e279e3093a7d4a52d827a23f0e7",
+			  "kernel_lookup_min_height": 1,
+			  "kernel_offset": null,
+			  "messages": null,
+			  "num_inputs": 0,
+			  "num_outputs": 1,
+			  "output_commits": [
+				"0910c1752100733bae49e877286835aab76d5856ef8139b6c6e3f51798aa461b03"
+			  ],
+			  "output_height": 1,
+			  "parent_key_id": "0200000000000000000000000000000000",
+			  "reverted_after": null,
+			  "stored_tx": null,
+			  "ttl_cutoff_height": null,
+			  "tx_slate_id": null,
+			  "tx_type": "ConfirmedCoinbase"
+			},
+			{
+			  "address": null,
+			  "amount_credited": "2380952380",
+			  "amount_debited": "0",
+			  "confirmation_ts": "2019-01-15T16:01:26Z",
+			  "confirmed": true,
+			  "creation_ts": "2019-01-15T16:01:26Z",
+			  "fee": null,
+			  "id": 1,
+			  "input_commits": [],
+			  "kernel_excess": "09f7677adc7caf8bb44a4ee27d27dfe9ffa1010847a18b182bbb7100bb02f9259e",
+			  "kernel_lookup_min_height": 2,
+			  "kernel_offset": null,
+			  "messages": null,
+			  "num_inputs": 0,
+			  "num_outputs": 1,
+			  "output_commits": [
+				"098778ce2243fa34e5876c8cb7f6dbbbd6a5649c1561973a807a6811941c12363c"
+			  ],
+			  "output_height": 2,
+			  "parent_key_id": "0200000000000000000000000000000000",
+			  "reverted_after": null,
+			  "stored_tx": null,
+			  "ttl_cutoff_height": null,
+			  "tx_slate_id": null,
+			  "tx_type": "ConfirmedCoinbase"
+			}
+		  ]
+		]
+	  }
+	}
 	# "#
 	# , true, 2, false, false, false, false, true);
 	```
@@ -330,9 +475,10 @@ pub trait OwnerRpcV3 {
 	fn retrieve_txs(
 		&self,
 		token: Token,
-		refresh_from_node: bool,
+		refresh_from_node: Option<bool>,
 		tx_id: Option<u32>,
 		tx_slate_id: Option<Uuid>,
+		show_last_four_days: Option<bool>,
 	) -> Result<(bool, Vec<TxLogEntryAPI>), Error>;
 
 	/**
@@ -340,95 +486,183 @@ pub trait OwnerRpcV3 {
 	parameter. See  (../mwc_wallet_libwallet/types.struct.RetrieveTxQueryArgs.html)
 
 	```
-		# mwc_wallet_api::doctest_helper_json_rpc_owner_assert_response!(
-		# r#"
-		{
-			"jsonrpc": "2.0",
-			"method": "query_txs",
-			"params": {
-				"token": "d202964900000000d302964900000000d402964900000000d502964900000000",
-				"refresh_from_node": true,
-				"query": {
-					"min_id": 0,
-					"max_id": 100,
-					"min_amount": "0",
-					"max_amount": "60000000000",
-					"sort_field": "Id",
-					"sort_order": "Asc"
-				}
+	# mwc_wallet_api::doctest_helper_json_rpc_owner_assert_response!(
+	# r#"
+	{
+		"jsonrpc": "2.0",
+		"method": "query_txs",
+		"params": {
+			"token": "d202964900000000d302964900000000d402964900000000d502964900000000",
+			"refresh_from_node": true,
+			"show_last_four_days": true,
+			"query": {
+				"min_id": 0,
+				"max_id": 100,
+				"min_amount": "0",
+				"max_amount": "60000000000",
+				"sort_field": "Id",
+				"sort_order": "Asc"
+			}
+		},
+		"id": 1
+	}
+	# "#
+	# ,
+	# r#"
+	{
+	  "id": 1,
+	  "jsonrpc": "2.0",
+	  "result": {
+		"Ok": [
+		  true,
+		  [
+			{
+			  "address": null,
+			  "amount_credited": "2380952380",
+			  "amount_debited": "0",
+			  "confirmation_ts": "2019-01-15T16:01:26Z",
+			  "confirmed": true,
+			  "creation_ts": "2019-01-15T16:01:26Z",
+			  "fee": null,
+			  "id": 0,
+			  "input_commits": [],
+			  "kernel_excess": "099beea8f814120ac8c559027e55cb26986ae40e279e3093a7d4a52d827a23f0e7",
+			  "kernel_lookup_min_height": 1,
+			  "kernel_offset": null,
+			  "messages": null,
+			  "num_inputs": 0,
+			  "num_outputs": 1,
+			  "output_commits": [
+				"0910c1752100733bae49e877286835aab76d5856ef8139b6c6e3f51798aa461b03"
+			  ],
+			  "output_height": 1,
+			  "parent_key_id": "0200000000000000000000000000000000",
+			  "reverted_after": null,
+			  "stored_tx": null,
+			  "ttl_cutoff_height": null,
+			  "tx_slate_id": null,
+			  "tx_type": "ConfirmedCoinbase"
 			},
-			"id": 1
-		}
-		# "#
-		# ,
-		# r#"
-		{
-		  "id": 1,
-		  "jsonrpc": "2.0",
-		  "result": {
-			"Ok": [
-			  true,
-			  [
-				{
-				  "address": null,
-				  "amount_credited": "2380952380",
-				  "amount_debited": "0",
-				  "confirmation_ts": "2019-01-15T16:01:26Z",
-				  "confirmed": true,
-				  "creation_ts": "2019-01-15T16:01:26Z",
-				  "fee": null,
-				  "id": 0,
-				  "input_commits": [],
-				  "kernel_excess": "099beea8f814120ac8c559027e55cb26986ae40e279e3093a7d4a52d827a23f0e7",
-				  "kernel_lookup_min_height": 1,
-				  "kernel_offset": null,
-				  "messages": null,
-				  "num_inputs": 0,
-				  "num_outputs": 1,
-				  "output_commits": [
-					"0910c1752100733bae49e877286835aab76d5856ef8139b6c6e3f51798aa461b03"
-				  ],
-				  "output_height": 1,
-				  "parent_key_id": "0200000000000000000000000000000000",
-				  "payment_proof": null,
-				  "reverted_after": null,
-				  "stored_tx": null,
-				  "ttl_cutoff_height": null,
-				  "tx_slate_id": null,
-				  "tx_type": "ConfirmedCoinbase"
-				},
-				{
-				  "address": null,
-				  "amount_credited": "2380952380",
-				  "amount_debited": "0",
-				  "confirmation_ts": "2019-01-15T16:01:26Z",
-				  "confirmed": true,
-				  "creation_ts": "2019-01-15T16:01:26Z",
-				  "fee": null,
-				  "id": 1,
-				  "input_commits": [],
-				  "kernel_excess": "09f7677adc7caf8bb44a4ee27d27dfe9ffa1010847a18b182bbb7100bb02f9259e",
-				  "kernel_lookup_min_height": 2,
-				  "kernel_offset": null,
-				  "messages": null,
-				  "num_inputs": 0,
-				  "num_outputs": 1,
-				  "output_commits": [
-					"098778ce2243fa34e5876c8cb7f6dbbbd6a5649c1561973a807a6811941c12363c"
-				  ],
-				  "output_height": 2,
-				  "parent_key_id": "0200000000000000000000000000000000",
-				  "payment_proof": null,
-				  "reverted_after": null,
-				  "stored_tx": null,
-				  "ttl_cutoff_height": null,
-				  "tx_slate_id": null,
-				  "tx_type": "ConfirmedCoinbase"
-				}
-			  ]
-			]
-		  }
-		}
+			{
+			  "address": null,
+			  "amount_credited": "2380952380",
+			  "amount_debited": "0",
+			  "confirmation_ts": "2019-01-15T16:01:26Z",
+			  "confirmed": true,
+			  "creation_ts": "2019-01-15T16:01:26Z",
+			  "fee": null,
+			  "id": 1,
+			  "input_commits": [],
+			  "kernel_excess": "09f7677adc7caf8bb44a4ee27d27dfe9ffa1010847a18b182bbb7100bb02f9259e",
+			  "kernel_lookup_min_height": 2,
+			  "kernel_offset": null,
+			  "messages": null,
+			  "num_inputs": 0,
+			  "num_outputs": 1,
+			  "output_commits": [
+				"098778ce2243fa34e5876c8cb7f6dbbbd6a5649c1561973a807a6811941c12363c"
+			  ],
+			  "output_height": 2,
+			  "parent_key_id": "0200000000000000000000000000000000",
+			  "reverted_after": null,
+			  "stored_tx": null,
+			  "ttl_cutoff_height": null,
+			  "tx_slate_id": null,
+			  "tx_type": "ConfirmedCoinbase"
+			}
+		  ]
+		]
+	  }
+	}
+	# "#
+	# , true, 2, false, false, false, false, true);
+	#
+	# mwc_wallet_api::doctest_helper_json_rpc_owner_assert_response!(
+	# r#"
+	{
+		"jsonrpc": "2.0",
+		"method": "query_txs",
+		"params": {
+			"token": "d202964900000000d302964900000000d402964900000000d502964900000000",
+			"query": {
+				"min_id": 0,
+				"max_id": 100,
+				"min_amount": "0",
+				"max_amount": "60000000000",
+				"sort_field": "Id",
+				"sort_order": "Asc"
+			}
+		},
+		"id": 1
+	}
+	# "#
+	# ,
+	# r#"
+	{
+	  "id": 1,
+	  "jsonrpc": "2.0",
+	  "result": {
+		"Ok": [
+		  true,
+		  [
+			{
+			  "address": null,
+			  "amount_credited": "2380952380",
+			  "amount_debited": "0",
+			  "confirmation_ts": "2019-01-15T16:01:26Z",
+			  "confirmed": true,
+			  "creation_ts": "2019-01-15T16:01:26Z",
+			  "fee": null,
+			  "id": 0,
+			  "input_commits": [],
+			  "kernel_excess": "099beea8f814120ac8c559027e55cb26986ae40e279e3093a7d4a52d827a23f0e7",
+			  "kernel_lookup_min_height": 1,
+			  "kernel_offset": null,
+			  "messages": null,
+			  "num_inputs": 0,
+			  "num_outputs": 1,
+			  "output_commits": [
+				"0910c1752100733bae49e877286835aab76d5856ef8139b6c6e3f51798aa461b03"
+			  ],
+			  "output_height": 1,
+			  "parent_key_id": "0200000000000000000000000000000000",
+			  "reverted_after": null,
+			  "stored_tx": null,
+			  "ttl_cutoff_height": null,
+			  "tx_slate_id": null,
+			  "tx_type": "ConfirmedCoinbase"
+			},
+			{
+			  "address": null,
+			  "amount_credited": "2380952380",
+			  "amount_debited": "0",
+			  "confirmation_ts": "2019-01-15T16:01:26Z",
+			  "confirmed": true,
+			  "creation_ts": "2019-01-15T16:01:26Z",
+			  "fee": null,
+			  "id": 1,
+			  "input_commits": [],
+			  "kernel_excess": "09f7677adc7caf8bb44a4ee27d27dfe9ffa1010847a18b182bbb7100bb02f9259e",
+			  "kernel_lookup_min_height": 2,
+			  "kernel_offset": null,
+			  "messages": null,
+			  "num_inputs": 0,
+			  "num_outputs": 1,
+			  "output_commits": [
+				"098778ce2243fa34e5876c8cb7f6dbbbd6a5649c1561973a807a6811941c12363c"
+			  ],
+			  "output_height": 2,
+			  "parent_key_id": "0200000000000000000000000000000000",
+			  "reverted_after": null,
+			  "stored_tx": null,
+			  "ttl_cutoff_height": null,
+			  "tx_slate_id": null,
+			  "tx_type": "ConfirmedCoinbase"
+			}
+		  ]
+		]
+	  }
+	}
 	# "#
 	# , true, 2, false, false, false, false, true);
 	```
@@ -438,8 +672,9 @@ pub trait OwnerRpcV3 {
 	fn query_txs(
 		&self,
 		token: Token,
-		refresh_from_node: bool,
+		refresh_from_node: Option<bool>,
 		query: RetrieveTxQueryArgs,
+		show_last_four_days: Option<bool>,
 	) -> Result<(bool, Vec<TxLogEntryAPI>), Error>;
 
 	/**
@@ -483,14 +718,50 @@ pub trait OwnerRpcV3 {
 	}
 	# "#
 	# ,true, 4, false, false, false, false, true);
+	#
+	# mwc_wallet_api::doctest_helper_json_rpc_owner_assert_response!(
+	# r#"
+	{
+		"jsonrpc": "2.0",
+		"method": "retrieve_summary_info",
+		"params": {
+			"token": "d202964900000000d302964900000000d402964900000000d502964900000000"
+		},
+		"id": 1
+	}
+	# "#
+	# ,
+	# r#"
+	{
+	  "id": 1,
+	  "jsonrpc": "2.0",
+	  "result": {
+		"Ok": [
+		  true,
+		  {
+			"amount_awaiting_confirmation": "0",
+			"amount_awaiting_finalization": "0",
+			"amount_currently_spendable": "2380952380",
+			"amount_immature": "7142857140",
+			"amount_locked": "0",
+			"amount_reverted": "0",
+			"last_confirmed_height": "4",
+			"minimum_confirmations": "1",
+			"total": "9523809520"
+		  }
+		]
+	  }
+	}
+	# "#
+	# ,true, 4, false, false, false, false, true);
 	```
 	 */
 
 	fn retrieve_summary_info(
 		&self,
 		token: Token,
-		refresh_from_node: bool,
-		minimum_confirmations: u64,
+		refresh_from_node: Option<bool>,
+		minimum_confirmations: Option<u64>,
 	) -> Result<(bool, WalletInfo), Error>;
 
 	/**
@@ -531,21 +802,20 @@ pub trait OwnerRpcV3 {
 	  "result": {
 		"Ok": {
 		  "amount": "200000000",
-		  "fee": "8000000",
+		  "coin_type": "mwc",
+		  "fee": "80000",
 		  "height": "4",
 		  "id": "0436430c-2b02-624c-2032-570501212b00",
 		  "lock_height": "0",
-		  "coin_type": "mwc",
-		  "ttl_cutoff_height": null,
 		  "network_type": "automatedtests",
 		  "num_participants": 2,
 		  "participant_data": [
 			{
 			  "id": "0",
 			  "message": "my message",
-			  "message_sig": "8f07ddd5e9f5179cff19486034181ed76505baaad53e5d994064127b56c5841b819534bbb4989713140b17ea203041a0260bb74e17ddecdf0b2fa80d410df5cd",
+			  "message_sig": "8f07ddd5e9f5179cff19486034181ed76505baaad53e5d994064127b56c5841bbb08d6eefbbf221687ae5002a77386fdffd62c5f93716cb31f73f410e052a5a1",
 			  "part_sig": null,
-			  "public_blind_excess": "02e6c0bb62e283ea33814bc85cd8ca9cd400860137f7c2f1a2b84bbfc4638a1ddc",
+			  "public_blind_excess": "02c15f5909a602ffbf542580b937269a49afff967dbf9d0950e7e9199f7685e676",
 			  "public_nonce": "031b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f"
 			}
 		  ],
@@ -554,6 +824,7 @@ pub trait OwnerRpcV3 {
 			"receiver_signature": null,
 			"sender_address": "xmgwbyjMEMBojnVadEkwVi1GyL1WPiVE5dziQf3TLedHdrVBPGw5"
 		  },
+		  "ttl_cutoff_height": null,
 		  "tx": {
 			"body": {
 			  "inputs": [
@@ -567,15 +838,15 @@ pub trait OwnerRpcV3 {
 				  "excess": "000000000000000000000000000000000000000000000000000000000000000000",
 				  "excess_sig": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
 				  "features": "Plain",
-				  "fee": "8000000",
+				  "fee": "80000",
 				  "lock_height": "0"
 				}
 			  ],
 			  "outputs": [
 				{
-				  "commit": "086e1e9e6247b3816a8a9104f4f47b2bea016702a6b2e84b1025a0c9652114bf9f",
+				  "commit": "0909a3bfb9baba12ec17b331c4aef5598b02d674002f7e83f560910b26067b55ba",
 				  "features": "Plain",
-				  "proof": "5cbe0375e698bcda7147409239a0fef34f426915599085d0f6088460783337bd8d3d0ecab54d0cb5b05666df2e12bd0130ff14b56a5b02469ffa0fc0b8951fa705114f432d3cccb45fe9b42c1e5ccb5991de59d44e428ee3d82a03dc0a7bb407eedb483710a187a396992bdfa214ce4f0d09771b5bbfb21839fcb5aa16c0b02e10c5680c3f06d22e59505acdf356ba45026846e2b631793de29b6a6a705b991889f27a0fbfb2eb8982787ae82b4991a18e15b332deaaabcebd2b1234c556d2c0bdc1ef133890b83f84344e766e7dc13ee3f46363bb9e4847f415621baf4a6929f41ee9b016453ace4d6847d254e774026e5d71ae05636ed40718b449ecf76431a84cb835f71b59f569b984a967eb45ffcf7f0969e986209b9037f2c2a7e51b4412c30796b6604543a71a40d8bac984d2df0fd66200f6798e5bdcc2c11b524fdeb2233708dbb2d9ba0983640402454a8216cfe6b1c046463b8f58cf71adb23f41917e028dfa7ff9de53f0b13e99b7b8bb18c81d2b3ef9c320b93d849f5c00dc703db2e0d0fc5949755aca090fd1f5ae622a8dbbc85d895baca50bf97cb6fb9f0c84f204be2e498a692dd9bd941c1f42a45e36b1d68999ba4ce0fae9054962da994cb7da12a0e095ea8711c14b39e7ff596c3deeff18a7751a5fa38377fddb8d26c7639a76312c962bbef49fe2414f24f6aa6c33e22cf45898bbb55feae12891df986229a97098e9ee315a9f7beff9e0f6c87af3d70f922f678c7bcc0f1f025a8dfe77b4adbc4e287269adb947786eee193a8b666640be02cbb61617f916c9563481f5cebf6ae531b1e493a6f570a898e36d461bc101e517db0487a92efc1e42e7af9d2e06f10847a23e78f8e90c62820bf250c299eac1d7798210434697774ba9d7e2c5853fff28614a5d408266b8924f72202153c01a477ebe2f68eb3813572869aca1"
+				  "proof": "654ed70c6afc94d1d335b761073711b56cc6c93651d7ea1bb95a428e089b11efe74d766a7cda043de32c128441c5aef5273b8534685c90715c3c4c1d476aa028088d88eda293bca115e1e4ce25a94ac27cf4ee1824fd5494f1f6e65120d1cc2040ea3dff8a9bcb1a524a7ed1e326e9c2cba520620f83bf36983495bc83c6d785a2ea0e8fa3b79744892ed4d3e2c74f0f323f48f5f90062b98e957a5ccf7485ed3f3f16356bb31177861280187ba25d68b36d6c36ae9fd4dcd4e0e8a5997ea62daae67a25bb90059a1f378cef21c7772be06c251a52ce7c68e7064cdb9f93a35c57e2e9c3a0de2229a188b2bd070172bfc57d5c2f826746c5fd277dbaadc5bdd552d136475fbe1cdf39589967cca604a0d064fe5b81e8a5d3864b915ea4f92697c55082bde32f9d069027637cdb17b4c4075acdad13f9cd80fec67db6394db0027003bdcabe23466a48e38e5ac71a01654eac95128e88e03ea2abbabe4af69ba6a78903b4906f63fe623e308c239c9836f42a7efea0ea00c375827f7606482373648b31bfadbe8515158781175b0d4f950a5454d2ce5fb8b00c7388a56382f21dd6407a2b447eba14d402f774201b0e53578ce5fc1121ed90487c858d1a014f8e64765c6db2901a33f9a37a2eb23246fa8a2d3dcf7a15e105ce4ad2e8355c121895c4e207e7d7435479787f1b9cf294bb6508b3a480135444e1e8062d9986784d90fef26ea145fd736cac9f53cd59a5d0195c50cbc728237a2e2950cf50743ec7f8de8d32b3edc726d2fe2f50c1881c5e31055fe7f80f6da02c6a8d26839135e10e6184e8bfcefcac83237335b79ffac61744e2a00401d3a22bb0e6d7bed91a8573e6b6279e2de7b67240363084bb6edc722a46775589e3bc0bb31241c3f802fac699a2a28d73b2aafc9bf0f1b8266e7ca2bc6484699705007b514807ac3bb306c98382"
 				}
 			  ]
 			},
@@ -616,20 +887,20 @@ pub trait OwnerRpcV3 {
 	  "result": {
 		"Ok": {
 		  "amount": "200000000",
-		  "fee": "8000000",
+		  "coin_type": "mwc",
+		  "fee": "80000",
 		  "height": "4",
 		  "id": "0436430c-2b02-624c-2032-570501212b01",
 		  "lock_height": "0",
-		  "num_participants": 2,
-		  "coin_type": "mwc",
 		  "network_type": "automatedtests",
+		  "num_participants": 2,
 		  "participant_data": [
 			{
 			  "id": "0",
 			  "message": null,
 			  "message_sig": null,
 			  "part_sig": null,
-			  "public_blind_excess": "02e6c0bb62e283ea33814bc85cd8ca9cd400860137f7c2f1a2b84bbfc4638a1ddc",
+			  "public_blind_excess": "02c15f5909a602ffbf542580b937269a49afff967dbf9d0950e7e9199f7685e676",
 			  "public_nonce": "031b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f"
 			}
 		  ],
@@ -646,16 +917,16 @@ pub trait OwnerRpcV3 {
 				  "excess": "000000000000000000000000000000000000000000000000000000000000000000",
 				  "excess_sig": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
 				  "features": "Plain",
-				  "fee": "8000000",
+				  "fee": "80000",
 				  "lock_height": "0"
 				}
 			  ],
 			  "outputs": [
 				{
-				  "commit": "086e1e9e6247b3816a8a9104f4f47b2bea016702a6b2e84b1025a0c9652114bf9f",
+				  "commit": "0909a3bfb9baba12ec17b331c4aef5598b02d674002f7e83f560910b26067b55ba",
 				  "features": "Plain",
-				  "proof": "5cbe0375e698bcda7147409239a0fef34f426915599085d0f6088460783337bd8d3d0ecab54d0cb5b05666df2e12bd0130ff14b56a5b02469ffa0fc0b8951fa705114f432d3cccb45fe9b42c1e5ccb5991de59d44e428ee3d82a03dc0a7bb407eedb483710a187a396992bdfa214ce4f0d09771b5bbfb21839fcb5aa16c0b02e10c5680c3f06d22e59505acdf356ba45026846e2b631793de29b6a6a705b991889f27a0fbfb2eb8982787ae82b4991a18e15b332deaaabcebd2b1234c556d2c0bdc1ef133890b83f84344e766e7dc13ee3f46363bb9e4847f415621baf4a6929f41ee9b016453ace4d6847d254e774026e5d71ae05636ed40718b449ecf76431a84cb835f71b59f569b984a967eb45ffcf7f0969e986209b9037f2c2a7e51b4412c30796b6604543a71a40d8bac984d2df0fd66200f6798e5bdcc2c11b524fdeb2233708dbb2d9ba0983640402454a8216cfe6b1c046463b8f58cf71adb23f41917e028dfa7ff9de53f0b13e99b7b8bb18c81d2b3ef9c320b93d849f5c00dc703db2e0d0fc5949755aca090fd1f5ae622a8dbbc85d895baca50bf97cb6fb9f0c84f204be2e498a692dd9bd941c1f42a45e36b1d68999ba4ce0fae9054962da994cb7da12a0e095ea8711c14b39e7ff596c3deeff18a7751a5fa38377fddb8d26c7639a76312c962bbef49fe2414f24f6aa6c33e22cf45898bbb55feae12891df986229a97098e9ee315a9f7beff9e0f6c87af3d70f922f678c7bcc0f1f025a8dfe77b4adbc4e287269adb947786eee193a8b666640be02cbb61617f916c9563481f5cebf6ae531b1e493a6f570a898e36d461bc101e517db0487a92efc1e42e7af9d2e06f10847a23e78f8e90c62820bf250c299eac1d7798210434697774ba9d7e2c5853fff28614a5d408266b8924f72202153c01a477ebe2f68eb3813572869aca1"
-				  }
+				  "proof": "654ed70c6afc94d1d335b761073711b56cc6c93651d7ea1bb95a428e089b11efe74d766a7cda043de32c128441c5aef5273b8534685c90715c3c4c1d476aa028088d88eda293bca115e1e4ce25a94ac27cf4ee1824fd5494f1f6e65120d1cc2040ea3dff8a9bcb1a524a7ed1e326e9c2cba520620f83bf36983495bc83c6d785a2ea0e8fa3b79744892ed4d3e2c74f0f323f48f5f90062b98e957a5ccf7485ed3f3f16356bb31177861280187ba25d68b36d6c36ae9fd4dcd4e0e8a5997ea62daae67a25bb90059a1f378cef21c7772be06c251a52ce7c68e7064cdb9f93a35c57e2e9c3a0de2229a188b2bd070172bfc57d5c2f826746c5fd277dbaadc5bdd552d136475fbe1cdf39589967cca604a0d064fe5b81e8a5d3864b915ea4f92697c55082bde32f9d069027637cdb17b4c4075acdad13f9cd80fec67db6394db0027003bdcabe23466a48e38e5ac71a01654eac95128e88e03ea2abbabe4af69ba6a78903b4906f63fe623e308c239c9836f42a7efea0ea00c375827f7606482373648b31bfadbe8515158781175b0d4f950a5454d2ce5fb8b00c7388a56382f21dd6407a2b447eba14d402f774201b0e53578ce5fc1121ed90487c858d1a014f8e64765c6db2901a33f9a37a2eb23246fa8a2d3dcf7a15e105ce4ad2e8355c121895c4e207e7d7435479787f1b9cf294bb6508b3a480135444e1e8062d9986784d90fef26ea145fd736cac9f53cd59a5d0195c50cbc728237a2e2950cf50743ec7f8de8d32b3edc726d2fe2f50c1881c5e31055fe7f80f6da02c6a8d26839135e10e6184e8bfcefcac83237335b79ffac61744e2a00401d3a22bb0e6d7bed91a8573e6b6279e2de7b67240363084bb6edc722a46775589e3bc0bb31241c3f802fac699a2a28d73b2aafc9bf0f1b8266e7ca2bc6484699705007b514807ac3bb306c98382"
+				}
 			  ]
 			},
 			"offset": "d202964900000000d302964900000000d402964900000000d502964900000000"
@@ -714,7 +985,7 @@ pub trait OwnerRpcV3 {
 		  "amount": "200000000",
 		  "coin_type": "mwc",
 		  "compact_slate": true,
-		  "fee": "8000000",
+		  "fee": "80000",
 		  "height": "4",
 		  "id": "0436430c-2b02-624c-2032-570501212b02",
 		  "lock_height": "0",
@@ -785,7 +1056,7 @@ pub trait OwnerRpcV3 {
 		  "amount": "200000000",
 		  "coin_type": "mwc",
 		  "compact_slate": true,
-		  "fee": "8000000",
+		  "fee": "80000",
 		  "height": "4",
 		  "id": "0436430c-2b02-624c-2032-570501212b03",
 		  "lock_height": "0",
@@ -816,15 +1087,15 @@ pub trait OwnerRpcV3 {
 				  "excess": "000000000000000000000000000000000000000000000000000000000000000000",
 				  "excess_sig": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
 				  "features": "Plain",
-				  "fee": "8000000",
+				  "fee": "80000",
 				  "lock_height": "0"
 				}
 			  ],
 			  "outputs": [
 				{
-				  "commit": "086e1e9e6247b3816a8a9104f4f47b2bea016702a6b2e84b1025a0c9652114bf9f",
+				  "commit": "0909a3bfb9baba12ec17b331c4aef5598b02d674002f7e83f560910b26067b55ba",
 				  "features": "Plain",
-				  "proof": "5cbe0375e698bcda7147409239a0fef34f426915599085d0f6088460783337bd8d3d0ecab54d0cb5b05666df2e12bd0130ff14b56a5b02469ffa0fc0b8951fa705114f432d3cccb45fe9b42c1e5ccb5991de59d44e428ee3d82a03dc0a7bb407eedb483710a187a396992bdfa214ce4f0d09771b5bbfb21839fcb5aa16c0b02e10c5680c3f06d22e59505acdf356ba45026846e2b631793de29b6a6a705b991889f27a0fbfb2eb8982787ae82b4991a18e15b332deaaabcebd2b1234c556d2c0bdc1ef133890b83f84344e766e7dc13ee3f46363bb9e4847f415621baf4a6929f41ee9b016453ace4d6847d254e774026e5d71ae05636ed40718b449ecf76431a84cb835f71b59f569b984a967eb45ffcf7f0969e986209b9037f2c2a7e51b4412c30796b6604543a71a40d8bac984d2df0fd66200f6798e5bdcc2c11b524fdeb2233708dbb2d9ba0983640402454a8216cfe6b1c046463b8f58cf71adb23f41917e028dfa7ff9de53f0b13e99b7b8bb18c81d2b3ef9c320b93d849f5c00dc703db2e0d0fc5949755aca090fd1f5ae622a8dbbc85d895baca50bf97cb6fb9f0c84f204be2e498a692dd9bd941c1f42a45e36b1d68999ba4ce0fae9054962da994cb7da12a0e095ea8711c14b39e7ff596c3deeff18a7751a5fa38377fddb8d26c7639a76312c962bbef49fe2414f24f6aa6c33e22cf45898bbb55feae12891df986229a97098e9ee315a9f7beff9e0f6c87af3d70f922f678c7bcc0f1f025a8dfe77b4adbc4e287269adb947786eee193a8b666640be02cbb61617f916c9563481f5cebf6ae531b1e493a6f570a898e36d461bc101e517db0487a92efc1e42e7af9d2e06f10847a23e78f8e90c62820bf250c299eac1d7798210434697774ba9d7e2c5853fff28614a5d408266b8924f72202153c01a477ebe2f68eb3813572869aca1"
+				  "proof": "654ed70c6afc94d1d335b761073711b56cc6c93651d7ea1bb95a428e089b11efe74d766a7cda043de32c128441c5aef5273b8534685c90715c3c4c1d476aa028088d88eda293bca115e1e4ce25a94ac27cf4ee1824fd5494f1f6e65120d1cc2040ea3dff8a9bcb1a524a7ed1e326e9c2cba520620f83bf36983495bc83c6d785a2ea0e8fa3b79744892ed4d3e2c74f0f323f48f5f90062b98e957a5ccf7485ed3f3f16356bb31177861280187ba25d68b36d6c36ae9fd4dcd4e0e8a5997ea62daae67a25bb90059a1f378cef21c7772be06c251a52ce7c68e7064cdb9f93a35c57e2e9c3a0de2229a188b2bd070172bfc57d5c2f826746c5fd277dbaadc5bdd552d136475fbe1cdf39589967cca604a0d064fe5b81e8a5d3864b915ea4f92697c55082bde32f9d069027637cdb17b4c4075acdad13f9cd80fec67db6394db0027003bdcabe23466a48e38e5ac71a01654eac95128e88e03ea2abbabe4af69ba6a78903b4906f63fe623e308c239c9836f42a7efea0ea00c375827f7606482373648b31bfadbe8515158781175b0d4f950a5454d2ce5fb8b00c7388a56382f21dd6407a2b447eba14d402f774201b0e53578ce5fc1121ed90487c858d1a014f8e64765c6db2901a33f9a37a2eb23246fa8a2d3dcf7a15e105ce4ad2e8355c121895c4e207e7d7435479787f1b9cf294bb6508b3a480135444e1e8062d9986784d90fef26ea145fd736cac9f53cd59a5d0195c50cbc728237a2e2950cf50743ec7f8de8d32b3edc726d2fe2f50c1881c5e31055fe7f80f6da02c6a8d26839135e10e6184e8bfcefcac83237335b79ffac61744e2a00401d3a22bb0e6d7bed91a8573e6b6279e2de7b67240363084bb6edc722a46775589e3bc0bb31241c3f802fac699a2a28d73b2aafc9bf0f1b8266e7ca2bc6484699705007b514807ac3bb306c98382"
 				}
 			  ]
 			},
@@ -1142,6 +1413,75 @@ pub trait OwnerRpcV3 {
 	 }
 	# "#
 	# ,true, 5, false, false, false, false, false);
+	#
+	# mwc_wallet_api::doctest_helper_json_rpc_owner_assert_response!(
+	# r#"
+	{
+		"jsonrpc": "2.0",
+		"method": "scan_rewind_hash",
+		"params": {
+			"rewind_hash": "c820c52a492b7db511c752035483d0e50e8fd3ec62544f1b99638e220a4682de"
+		},
+		"id": 1
+	}
+	# "#
+	# ,
+	# r#"
+	{
+		"id":1,
+		"jsonrpc":"2.0",
+		"result":{
+			"Ok":{
+				"last_pmmr_index":8,
+				"output_result": [
+				  {
+					"commit": "0910c1752100733bae49e877286835aab76d5856ef8139b6c6e3f51798aa461b03",
+					"height": 1,
+					"is_coinbase": true,
+					"lock_height": 4,
+					"mmr_index": 1,
+					"value": 2380952380
+				 },
+			   {
+				 "commit": "098778ce2243fa34e5876c8cb7f6dbbbd6a5649c1561973a807a6811941c12363c",
+				 "height": 2,
+				 "is_coinbase": true,
+				 "lock_height": 5,
+				 "mmr_index": 2,
+				 "value": 2380952380
+			   },
+			   {
+				 "commit": "09c22771c700c9ccc1feea8fb151b4e496607bb442f1e1e7bb93992f6422886954",
+				 "height": 3,
+				 "is_coinbase": true,
+				 "lock_height": 6,
+				 "mmr_index": 4,
+				 "value": 2380952380
+			   },
+			   {
+				 "commit": "0834ced7ae2dbf08f2008ff99fe0f447863405c0622233ece68d39e2ae02f7bf0c",
+				 "height": 4,
+				 "is_coinbase": true,
+				 "lock_height": 7,
+				 "mmr_index": 5,
+				 "value": 2380952380
+			   },
+			   {
+				 "commit": "08e0404fe044830d8f5be9953be5c70b5b7d525e4ecd3973437d9d6005ea5cd2bc",
+				 "height": 5,
+				 "is_coinbase": true,
+				 "lock_height": 8,
+				 "mmr_index": 8,
+				 "value": 2380952380
+			   }
+			 ],
+			 "rewind_hash": "c820c52a492b7db511c752035483d0e50e8fd3ec62544f1b99638e220a4682de",
+			 "total_balance": 11904761900
+			}
+		}
+	 }
+	# "#
+	# ,true, 5, false, false, false, false, false);
 	```
 	 */
 	fn scan_rewind_hash(
@@ -1234,7 +1574,7 @@ pub trait OwnerRpcV3 {
 		"Ok": {
 		  "amount": "2100000000",
 		  "coin_type": "mwc",
-		  "fee": "8000000",
+		  "fee": "80000",
 		  "height": "4",
 		  "id": "0436430c-2b02-624c-2032-570501212b01",
 		  "lock_height": "0",
@@ -1252,9 +1592,9 @@ pub trait OwnerRpcV3 {
 			{
 			  "id": "1",
 			  "message": "Ok, here are your mwcs",
-			  "message_sig": "8f07ddd5e9f5179cff19486034181ed76505baaad53e5d994064127b56c5841bcf011cad082b7f92cee5cc4546688760c1ec1af07b81d572c8548f39dece9344",
-			  "part_sig": "8f07ddd5e9f5179cff19486034181ed76505baaad53e5d994064127b56c5841b9eff89ca02e15d91c7081062570b61dc60dd5727a35cc2fa329528eb30c86532",
-			  "public_blind_excess": "03b3041e0521339d1f47a5684a391b6185174e020274d02dffea0cc16ddb6b188b",
+			  "message_sig": "8f07ddd5e9f5179cff19486034181ed76505baaad53e5d994064127b56c5841bc07c1b899aac6e4d5b44f3dde53f1c8031cdc191bf25c2cadbc0aefa57ae335e",
+			  "part_sig": "8f07ddd5e9f5179cff19486034181ed76505baaad53e5d994064127b56c5841b7d6992795676892256df4fc1ab11902a9f5b827e0c01fe157bc655a58d725f9b",
+			  "public_blind_excess": "026f382590590b854a8c85ccd7933d6deaaa0568ddad12bf5201811bd49d82d15e",
 			  "public_nonce": "031b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f"
 			}
 		  ],
@@ -1271,16 +1611,16 @@ pub trait OwnerRpcV3 {
 				  "excess": "000000000000000000000000000000000000000000000000000000000000000000",
 				  "excess_sig": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
 				  "features": "Plain",
-				  "fee": "8000000",
+				  "fee": "80000",
 				  "lock_height": "0"
 				}
 			  ],
 			  "outputs": [
 				{
-				  "commit": "091f456fb46ebae63bb4b6a492de022b85fee662a720e84f9efd7fe2ddd43dfe80",
+				  "commit": "0948a8c60d54a8f23863509f351c5d1d39f030688cc933e87f4b2869983a8f69c5",
 				  "features": "Plain",
-				  "proof": "a96040e55beee3c77b0c916372085e75dc984d1b7a0354e7516c3e4b5072266072ef111a03c68f643ea4f0d967f1e04ae4ec601185470b0ab8a636497667f0e405b52a57043a76508b3f5631545ae00d43db1c2a05a656142159676629d941027d8e8ec6f3d025b3563628f0b3146939a9ae6ac4a36af004fb46f7073b5af9ceeab81607219858108ad86f57c11b708b911d366890d798846a0ade70c8d2ee065ad2b9382f236867a9c8f9febdd8d6a0f91b64b9c7ca96dca9a68263eeb1d726f2c01bd94678d54a30879e873738ed3fd87d13b6f5586aa5168cdae12c2ef72614f3bc0504770c74276d4e35d5f80115c97b1774a3fba01e8cc113b1391c1bbea599db0987b80f995e0b6ceb69e706561cac276b9055c99f8418328e779b017ee0e3001dddd284d447a846ac1b88326af8baea6918cd77b16f3b7ddf8d79b4d145a20cdc0d66b56ad9ae121c6f8fa1fdd7207af69034ceedcfec6c1166b9d92967e703a1de7e081e35d724898796a49b6cc15ca88750b8decf468a9b0384390d5a8852f122155c61400e608fe87c3a2b5eae74284897ca26047feaa72349752c0be8ea9229e00821d02592c6ab3ab489e2f0553b0aac0f8cb6813e8f1e496ee267a0d6520f3a71ef6f0a8916a59a998b1b5154f76b0575cfe7da95c4348d8f631f03ddecd264d027b671240c2230ade342e75a7d0a814045e61db93cdb8b5228c1831abe67dccb4d2075b36c91af0c449da96540582b7f1b805a9dd6b32198093af9cc999575e9898d28a0e3589a59b71a284fd6c8a777c7a8dd7a96604c097cd10b83de9de0efa5a4d2a54b6b586453b88f8b1ceff9b55db04f020554d53c346f6229d30a5c87d766fc92a9480cb9f6a9384e79fc4e5de093611cdaf405f691837d4e41fbce291ea19d95cb426c5d216b397d645c0bfaf4cd2614d4532b1ea00d07e1"
-				  },
+				  "proof": "760aa6096960b9f50d2fab99c1f11d527571cb485bb7953538b0583667be30e97f71dc399b752f160f655c1399b151814ccfa4530b05c99555556994a9110c880be0f37e1c1b7d7d04f83c52289d043e5b532c6023860f0afb15d65baea7d043ec559fc76ba5764c1fbfe8a1cfbbb27b85cd917d55c56f43c9d828c4f9c6a2999811979a6017a4ac682a1f97c913767e8b68a954d747fe80039e211e36aa268057a9163d5ccd28887d4e16debd4f3260ecde029baeb0f0afd0e96fa834f25c8197e3df98c9ec70e724fdaca062959e3fd91b8c085de7db0efcb7c0e4794bbb431fe9beada4b715c24261025d09c6bacd4650f1021d62fea73dcf535760b5f3c4999c7eab87454f2c8817b9fa511c3be89530afd2bab52d14f9997c859dd0701dfa893709144a0c1fd16f18c24adc27c17884da6fbc6087c05d704167be62ba1fc1fe03791c0a9ac272cd735ce00a9b221bb3701c3b97e71320f54d124f157556c8a3029ec830563fac384f8a3326bc61721b502e1f376df06639ae016e73820f26d6ff6baf6df600908152e9f21cbc4989ff0c63114af3e6cbcaee9b5f009c85f5aed892c8c90f519742df461332899510e6537474feb9bd4ecd212879bf9ece5d0bc8574f198f7fcaf1e3c6028136cee826aba7460986ec1c564e894dbc584553be9d552e8c1dd27e3f289f6be8c04fdd562c008589e0067a2b5353e4ab94bb4f8e393fc54ff3cf46f57707ef81b4e7e6acb3c41f3223014dc7627d4dc9737fbefef46dc1f62eda405edda4b637338f0c2781830ec4c84dba822e8e9a0009c286dc4038d2518b5491fcd5562eaf753868914fd38cade2bc51f34e2cb1ca8b4a6b623d8777b1f2492c9957196e1a443139828cfebdff70e7bd5375335605eff13bfd7384a13665738dfef0e374257e7dfedef570169a27bcd05d70ff0445e014d2435d"
+				},
 				{
 				  "commit": "099210eb73958b9ff3249af117e1b41799834b219be9bfe92e47d112f797edff18",
 				  "features": "Plain",
@@ -1386,7 +1726,7 @@ pub trait OwnerRpcV3 {
 			  "amount": "2000000000",
 			  "coin_type": "mwc",
 			  "compact_slate": true,
-			  "fee": "8000000",
+			  "fee": "80000",
 			  "height": "4",
 			  "id": "0436430c-2b02-624c-2032-570501212b00",
 			  "lock_height": "0",
@@ -1405,7 +1745,7 @@ pub trait OwnerRpcV3 {
 				  "id": "1",
 				  "message": "Ok, here are your mwcs",
 				  "message_sig": "8f07ddd5e9f5179cff19486034181ed76505baaad53e5d994064127b56c5841ba6b472f5cbc5ef2745dfc68c43b829dc46ca5a4ea308338c82e42404621a0762",
-				  "part_sig": "8f07ddd5e9f5179cff19486034181ed76505baaad53e5d994064127b56c5841bb431617fb560348f12fb9a288fd758a3189958a50d5cea436417539314b235f9",
+				  "part_sig": "8f07ddd5e9f5179cff19486034181ed76505baaad53e5d994064127b56c5841bc9ae9dba21a046e980ba1607c74bd717b501feb67597ce551951061152f16ace",
 				  "public_blind_excess": "02e3c128e436510500616fef3f9a22b15ca015f407c8c5cf96c9059163c873828f",
 				  "public_nonce": "031b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f"
 				}
@@ -1425,15 +1765,15 @@ pub trait OwnerRpcV3 {
 					  "excess": "000000000000000000000000000000000000000000000000000000000000000000",
 					  "excess_sig": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
 					  "features": "Plain",
-					  "fee": "8000000",
+					  "fee": "80000",
 					  "lock_height": "0"
 					}
 				  ],
 				  "outputs": [
 					{
-					  "commit": "08060fd6fb7d5ccb0fba022908480bfd63a3697e8ea6ac37bc030f8f79bfd456f9",
+					  "commit": "088b2538249614278dd45416eca661fb9e0454d0a5e95bc2164a585097bb0db54f",
 					  "features": "Plain",
-					  "proof": "612f1a1680b0a0aa3be975e7d240f6d241f879fc2dbfc4f012986e907438364002c3614fd2fa286e411679234fe1f5d7875b75ad003bf1d1f51125ccc922287501c7b3d688a66a9454b01d85d96246075846a2ff352bc88f0b5910b19aa4a199ea006518bdd287245774532861c023c080fc4dc15f388f8d36f0caec75e2cef9c36212a67a0b87f797079e1d3f2c569f8d572ece50a6ba58fba196c3295d5a37edfdba943ad26214d8a7434c48bd7b7c8490d54b96a7efbe7662c5a87ebd8f206c84533d757a485901c942fde40c6062e6d93ff926b42cf387f2e251965da40943b740db465c3dd7cb541e7684c9cd574d2e53d9cab534622ea0f299f6cb731fb3a4d76d9e86b2584306393ee3a9d9de88095782179a9285dad7f6a19ce5179f3ef1e4e163f56fe03519cfa76d0412eac135f850ecca7f131547a053bf956534542749c15ab697ca40323116174862ee510942b5955aaa1ce7cb82db6387e3b8f74b018ef2ce2f38716f5962a630b28026a5b242309355d8055abdba3046e4c68e737e852c014ac4cc31f6d8386a724ae99fbf407685c5478343f0cf283eea5c3c4104a440ab2b738478592da08f18d70b85fdface7ce649f8b9e86e8658f8517df888a0d1a2b5a892af63fed7194c84b58e38b665091ca672c8e557a539b8f454e722665c861bfaa87519ea3e6c9e31b98b72f9a164d6f192e8ac5798d90f7cf843479534ec7d2cc292736a3b8eb47282ca5d93cd1c74306e2957c72c2e35ad0488014361cd4a8f3f2108c794914b907314ef307002db9449f04ccf84d91a97c6c98b7dedb5231bb638fc05ab946a204ae2a49d6000201af197bbded8df64e3daa8478ae955e0dc364f673c95a25f315cfafba437e763d8aff5deaa453e6ce11a997cd6810a843658f85f070cfefab95f530f7aadd76e0a2a224a9a5a0f2b69e9e05c"
+					  "proof": "eab33ba40cc1263ba109654dd911e6654ebaea53e904ebf8e8ab288fcbe0036bd286519ac5146fad043bd673df76787dab7a1e7aa54dcb30dbc9cc9d45ee1d0202ec22c2ef6eaddc85df385dfc309f47fc39de2988eb2a41774c2b0c7618f6810db53c16c85629e76a1a7aa0ce709d08b0882eb32f0235241363b8cb3e94a59b9c3f4262edc08efbaf7b857524b31de3cc711e5d01ca5ecf459e365b556c089bac5b56b407a918e7abf415d4f331608666114cb57a5cd388cef72adb0db0d868dd68b4af754c85748ca9e4ea3c7ee2638a677f7802658b312e08c39bead82fee0fadd96a4333e3ef4cd83419ab227f0c4d164af88be96bd9f643d9ff677141a87c9386728b4f67c103b808a42d561d07d88ad1ed56e826226a1f20a2bcbfa4188b5d05a6f01bdd2bc8b1a2eee5172cba35a5ee996d25adc9fad3b9db46a1d8a13fcfc6e4c9c37e69c0ee608601f3329098d41c207e1bcaaaf23dd76fa8c3f6d66fd200f83b11b4f402459af7009f245a5f6f6a4bcb902d941fd6326aaaa3d2d8583ecedd35943e5b24ce7ba5bb6cab3282143f4651824c6fa160d748b9d37d38f34c8b9d082725b600ff5a1452a585042daa9b673e2f8d8ac09ad55f735f3f6d4266a1684e5f03f8f7f6dc5c673c7399fff94f6f1f6273fc0226aafbc8b589223aa62e76473130ed7eeefb179462176f858fbf76d11fb145c802b89dccd13907ba6e34ed58579e57b45c32f95362e98d3cd3a795622cae2b070b3e07c854b8a23ab279358f18c13df308bf82574b28ec5f12ce1c59fb3bf5c379274ce2401318b6ee3888d0fbf157285bd066aa83e77c00b01dbcd089f741b153f2ab4d7f2d3f417e5cabd0a52ed7d3502760f2252880626a66d8dcbcc19c7d5f9a5a5e4adb2a6706d1467a3e9cd8afb6e028b10a57acd8c0aeeebed0884c9f3ca5e04cea406ae68586"
 					},
 					{
 					  "commit": "088119ed65640d33407d84da4992850eb6a5c2b68ad2ff2323dee51495599bc42d",
@@ -1442,7 +1782,7 @@ pub trait OwnerRpcV3 {
 					}
 				  ]
 				},
-				"offset": "b371a7ddba22c34a82655137fcd088ed7f130080aac0b2e3c933e6262c970313"
+				"offset": "01ed09a32ecd31908d634fa722c0773fe1c6b23c431a8f0b078f2b0fd6244520"
 			  },
 			  "version_info": {
 				"block_header_version": 2,
@@ -1487,7 +1827,7 @@ pub trait OwnerRpcV3 {
 		  "id": 1,
 		  "jsonrpc": "2.0",
 		  "result": {
-			"Ok": "BEGINSLATEPACK. Sm4xZGYS8duoYWS pt8JCkYPxnShZp3 o91CusaUNkuaAGt WEm5MG2HayRfZ9j RshWAUnxuSsp1AH 62xMedzxR3ueMru f2qLubPQm7Y3c7M 6qQsLkH8cGMRjLC jqpRgoDbujKavMH dTtJxi6JDMrsaj9 ZieNjJayy7Bz7f6 oVkaCGnCwjEX58C sJM4Yb45qXSgmZp A3qbBduCgEmBnMg AocCXC1tHM62uza BUwfY79FZuzYjSS nF3zRGDcHaahPkS KhFr4nLPxejRNtB RxjfGTfMCEP1MKL C7PyQipqth68SpK dL2eSdnV9m7JrYD 8hXL1mpuMT6Wgud kejmnk19K6Yq1Gz kGPveW8U8FSSEm9 oD7MipfCy7ZKuAa e4QbTsnCaTgb8vU Xi8FReExfFgys6i P7nhNyBRx63LGzy iCPJ8GG4qK5NXYe dwtJRjyuHkr7nud 2JNtvAYzFoFivNm CDvutm5Jt1Z7s6h v6m1Z3gg3iD3DTn Hbpj37WAHXzRWJD XpBXrZxPgXdu3qJ t2pU3TzikieNgHH kza6NepbrjN3Jcn xeZY9DBRdWFSLGk xeGqs5GzdxQAdky Z5mC59xwfcU7QGB RxuX66ZKwb5Dhi2 iLrTsGGcQCtB2bn 7uVge6PEa9qhpKz VoeoCMAs6mYypCX 6VzfCmJngvsiGXT uAusyqTG218ZT5J XGJYTu6yfavHf3X HgqQjf7e28y8Ump AirrEbnV8JEpXCs 5cqBwJUY13Jqd7z 2WcZ14Zcxex7cN6 EtXTQTaG17LGk2y Nys4yxYgnq537Cq LMte581nFzPpSNE kvYMtCJ6E4Mj59c zB4XLNmfPYWoP8o gp7zcRUJq6rNgeX jxJsbuUWfNDXZvs RNNMG9HjKztTpF1 RhNSZLQPLUv7oCq 3TKZWCqXEEntsTn X1wFJu8EbvE5J5Z 97DTUedeCGVm2R6 RMNFagqTYhvvzbY 1eyX91qCwrkTNfb zBFtE8j2X6PLi2U TPnTk9sXhoWrHYA iXdm9nzfgGsYMTB Mvhvpg6TsgjcDmg Vz7oVXuqstLjCXz ZY2YRjmv9bwUWNc 3pimJKyFUP9xA5z X2hmxPkCYzMB2gg M9uqmJpJnfF7Mnv urYpvyPA5fBQ2Ee k93kjMBaazT5eEb r5rB9GCg4jMkwEH tVhqfSu7NaUDJiX pt5oWaRCB4Q1cSD oYfA83Qdvs2add4 jVHzjHxhCnY3DP5 zFUTT622jU8GJqC HcuWuMcpRTf21EQ G7PbUorQ21KsJ6K GHJZjXLMLCBErhW rKUTys6ofwRo8Dg 5TY1zQpu7ZuVhdk LCTa58UgJaWJj9j ucU383xqqMwiQFJ 1n8G1JnNmZ9dopC uR1trzDixRauXQB QmYewp3NmuBJ2Yz 1h98s155sqTqTY7 3q89hARR4S1zaYg rQcU37q1E5g1Mvu Wk6fkLwpK1dWPDT qQueq2hBt1XvjQy JVWS6JfRTARZNXb cCGBmMRertgmsPL GryY9ebc6J36ELC 2UHeaQU2Yzb5PXm RbMwhKeUMhEYbcX ee3u2hzA3K3USzh yzCuGpbMs4jtB8f gUVYssTw4Dxj5G1 wmiuPVsF3V2GoED PsfjrFEMfQGCh3Y KwzJfzfLeRbqjth 22qFEFvvVVnpcd5 cqyFWYWo6D9rXLK h1Gi. ENDSLATEPACK."
+			"Ok": "BEGINSLATEPACK. ChMr2zxMBYoQzt5 dPUaWxEu6nMDXpB V5fdbSRER68nx94 1Pcksp6ymXqE61o GqXUhqNFWkvdv3M TfvNquRPNoN9qPP 4rNszCMD9f3u2pW CNHTiB9dj8cPDsW VDdzQgMLVjq1fab yAybLrrRapaiHyR fGTpEktHY7mzXPC FVnQfXMMShq37jZ s6cG3p1EqjeGskq BcLGMGwn6i5cmqx Uz7HT9DR8o5n4eF XCo2TqSACaKkYHQ 5gAoPYhpdtxWGw5 AtcQfWcd5iTD5Ey juEstYWMz211ukc QSJ3CQowFF8u3eH hAVbCx2PxutJpiH PcRLT4GHrnwwi1Y VGsuwrbEu8ikEJd z4hzBU75dNwyE4P WiVTyv45KKmUenF uEjre5kbMjmhmn5 VYympdUmJSEs2Ho TruZ4ob35JRBMpj fVjA7roYSrjLbRJ LkoTGeAKZKD1MLY F4Ao4A3eEttQWVZ rL8TJw8RYL5xWiV WiSBwW1bUkWJFQq nMmAK4ur8tQvmD1 h7qVs9iQZ9zjJgJ 2B26QPZfvEucPu9 AFgZF77br1N13mG RadWfmLVFg9UDBU tnB1VeNSzJP7aM1 Z5z81UcWKkiiXGp XnzkJp1hckFoNhP mdPLRJCzL33Asw2 n9zREwSFwrhvFr4 anJkKyFUWqEcnQK DgDXrarFgrxQyEU uZn4n7pQ1dypqhj yhmiTTBWgJPo2vi 19VmM7MGnFipykd 3jxWQeFBBiirU1X QUGDEXJ2AT2JsZ9 GrFWfKx977wz8uf KR7YWQiUkPg4EmC eLZQngBfxKoLfjN PteAwJJFAmQx7kW 6htEAmv5yZC1Ejp 7uESpewwUxFoJ1g FXCDJg1ck8AqY2j TE8tiGSMNbbBZ8L N9Db6q7MJRtrkT4 2LoTrnuCBxx9sJA NVGMtm9DWhojvFP q95B3YxwYhoB9xQ yJDXCu7ocx2KQcU cSzTQUaBL3JyoKX RbYEqpFkD9Nnct3 ivHadiVETyc6uff vrBLNbEMpgoSX7V 4pKKke6rVu81TcL pcvgG76n19UcoN5 HFYVwEAF837WQnq TVQUy1j1UQ7d2pP SUEJHqNo2QyySCB 79hQU2WdnR4EJY4 AHgKG5zTAV8Gah5 jDGgYFRgwjLLEWq pkHY2Jhsd3cgKbS ZvQn2UtUMGySwZ2 SYqKVprdfv65naE avXCr4MT6uZHky7 iEXwB9Myh4x4WKK i976ffw28yGDmRN osj53XCAcvjsii4 j2E7qkUXyNSkGRm bZM4GzameEPiDNe 8FXerPBTEvuzgLH mv7sPMsevEcfPb7 k4eXk13kQMwD3vX Ew1nyCaaUb9Qmwy NVVmU9R8C8Rv1G2 V1do6CnTRo8oAtv oqpDmeGv2yiGs8T GujGsTRKgdUN3gp XpjcCRg1ZHPuSgF EBTBSF3MEWipPMZ daLXKcgXr8T82kP zcqYggrFxYP2QD4 HuJn9TMt3n8xxiN ay3rxUPQUdnJ7Dz byQV8CHxoK2QGgt x7NTr42eB8gSPpB rPpvxWshUKQ6U7B i93UKMrAK2xiLnH Hez8jFCDTqNZCp9 qB8dzTkfavQRxV5 nD3tHxKqtx2Yphk 4Xv5eJzF8gXafMt stcrLngZjvrgmdV ZjY1w7bwPixHCqQ hs9LLm6mEJmS97w SotoAjSpffqxTC2 HeX8. ENDSLATEPACK."
 		  }
 		}
 	# "#
@@ -1516,9 +1856,9 @@ pub trait OwnerRpcV3 {
 			"token": "d202964900000000d302964900000000d402964900000000d502964900000000",
 			"slate": {
 			  "version_info": {
-				"version": 2,
+				"version": 3,
 				"orig_version": 3,
-				"block_header_version": 1
+				"block_header_version": 2
 			  },
 			  "num_participants": 2,
 			  "id": "0436430c-2b02-624c-2032-570501212b00",
@@ -1538,14 +1878,19 @@ pub trait OwnerRpcV3 {
 				  "outputs": [
 					{
 					  "features": "Plain",
-					  "commit": "096e1669267c22ecb38c466d73b8578261d8e91c14dd66702dd5bf34f4232e10db",
-					  "proof": "7d567b0895a1103d19446929da8b98f2086819507ddce4b9dbb5ce6327107744e74aba59ef1834937da1b86eb7c1c1b0bc11d1c5d5ec79d25bc1e52aed1656f60d46f6878ba5ca8639efdbb9203e378e91171c11527c4a34713f06dc22f58ca4a08e68d83ff897e61cfc145fe376fa428b55e25cf20d15f10b9054778229798b30fb4e45d817a5053b682dcf591481a3c8174cfbba81e31aa525d5b884ca7a016713178f26c0fe8ae1f88b5382f8e70c4d91fb3828c0f307d828aa028281d3551525e68d20827ab0e6785c6b5747e895dcd38429b44e62b7f6c1c921d87ae954a9dd6e967ac52e6cd13a1d4bb2f1434da25a0723ef9c869cc573019577552dd0e0f808f8cc57723b041320025f6433779fe907998a4ec7606bf884b2199253b502065bed8e0625c2df858d6508c1aa44deddc68d06d00d81e97720e23e15a3464ed4733fc547e9fb772e563a1dbcd27ac55e40f674f9006e7dd4465444f3eb7527cb01905dee69a51cf2fc1810c861dd0834e7649d594c3e1740d85343a6b63c8a9e0a0f63059031899b38dfd9a192034d54029bd35e683ccab46282519b26cae20d398b754357abe1cf0370890f2897b5d8ada4fb3da777a8f8f1daa4197a380e6734504117dd2a92ea1917f174c44c59e0b50c6b7a5f9eb14e6d96cb6b3e5dbcb3d0eaf0e4aac1b6616d674bb708b7559e37de608e8a828bee7f25f627e2f06d9a87e8d651ade39e1e65db7204b94abc0b7ca6fdd75aadeeac6a876b6297e38039734ebdfa9a555152b4293cb00e423a66d64f827afa4748dd6fdc1dc33332bffb820dacbf5a6d347042db985bbd9cf476dceb45d6978035ba03d25612243fc164c0a902017ce7ffd632d041fa3c56554739e78c6d725ecbfdaa0739d3649239fb53294b7a46ee6ed403bf3815f6c78f06a8ca4e3c9b066234f7574fb6ea8f17d199"
+					  "commit": "082967b3fe580cd110355010ef45450314fb067720db01b0e6873bb083d76708c9",
+					  "proof": "828bb24121aa0332c872062a42a8333c3ef81f8ae37d24053d953217368b3cada90410a50509a0b9fcbb5aded41397fc00ca1ff5acdac20d48afb0a3281d21e7026d32fdc6c5157461a35f98a809ffa09187c1e170ea24652ad213b7e4c9878654ac3dd9a8915eaf742db53182fcb42d2d341fbdfe8bd31bd001f4ff2c1ca9f9b1531da29137214f211edb7a5eb8f494cb8945f8527dd25bf7e698515043db4249540720008a708db5342230d05b069c094688ccb7c07d4a4a2293ea76cf999c555dc0ddc757891c360db1901bbb4dc20cae997f875f8de482d8160e05d60f9b0135e0fc313d8f953db78f1ea252449dd81cfa22dd895512ed39d566f0924542b543d25fc9fc7a819d228f3b0ee5e381f088f54893e86437dafc49dd923b3e6dff956ca843f951910379531fac9bb5fd01a182dd32a4c597f92da3c01af37cb9b0ec984500884438e74e54d7e76fa1ae7241d5050b13376310b24761634a6f6eb7cf000082f50ed7c1899d7918023d4f877586f964932a7af72e7a4984ddecfdd1921a2e1b80b00d6bd2e64a3f4cb6915a27a8d17a69d163cf45220a13fcddd15dc2bb91ae4f1b6a67224ab3b23e8d7d785df178ec78a84cf42cea086426f563822c8a4271a0b89bb21f84b643dbf1de21b6395039d673a376492767199fa36ccd9a13628ce61695424091acc16059450d59bc59fa7879e7306f5727217211b0264a6a560f886d520e41406ef45b1668805b88d246c5b2ca5a1762042c85be34fcd420ac3843f32236d079b4bd57d6b8d8013d9d18f8efb55e8e443cd9e1af9b144e7a56c8c6be0138af3b4a6c99bee9109bed2bce2e5145e736b125a2ec19aaf3fff713f6897fdd4158ce2ab04706b062ca2847bf70259c0fc4b0d390dc7fdaf0362047f775a912bd22da9d40f04d9790bcd5ece4b36b74c6c340b48c2926b916e8a9"
+					},
+					{
+					  "features": "Plain",
+					  "commit": "0989d52e17cd07b2252e4317a5e2f92f74ead54e9baaad4b12d766c141f626dad3",
+					  "proof": "6f9368ccc85c67cbe63c343816667d60dd756619f6c7a531c6086183c74be557974e535d82f3a59bacc2bba17393266bee8e2853d2b6522b1320900e55ec4eaa06d9c3da0242fbf3269af9b7988e3004dc6dfefcede0405d7c8fd43e1b7312d2c36a71bcfe3ce478b1f364d7cbb077cb990115e0d24b3873c3d7c3eb7111ce2a37b595edd2b44990dc96c4a56feb1bb9f598335d95e35d3025ca8282e340f3795a7a07b90329b5f5563fa48fe666827c140f5f8031e8d251e5ab0dff1c28437ed4013a39c7c61e34fbb34830e48ff2362443c2350bbe2fdc75f17f67a0285dd886041832957c0e62926bed15aeb2736387b3f89a15a624133eff824f5ad6c6a6680daabfb796760cada8bf9f91d1dbacfc2404c96cddd01860eb2572d64955d476ed976ae56c34fb2ada8f0e39086c772e951c0008d8c2e354681e69184106bc2d48680767b8b0ffb8ff3fe9e1b12f359a313678cc87413cc04b389eecd8ce52ed0702c48b39cde55a883298eed487ea7d747d7f638ea65fd31f4b38dd611d4e60d5e790425f8bc09f3b26b845a37c4525d166a7af7aa0f32590dc843362a783f937033f0be33337367328ce7b9ad7a06ac1c752019d761c8e34e3668cfa75dfdb0a4508eb594ac022f15a40a8722d6c7a6ccd13b6d1f37fe8a173b27cc4918c88b58a8604004624ce32100ae5784fd67d68dce8e42bf9826d1d1f7335b5e972536973c358ba12c80efc5798a6276d813a47e9f3d1e4a84fbf4acc1f26d916babd632077cd1df97e23fbf03b82621f8a0fc461e7b2df4299f987bb87fcfab202c80b79d3c0f572d3cd2bc9afde75e609522fe10bb7a33d2d9b6402a425becfc336a99b74c7c0f3a34f894a76f6ac246e72e74ff9acd06c6ab703d4f183b49143e7748652493396db021a3b3d7926196ec3fa55006697f0a025471eeb4e97fc5f854fb4"
 					}
 				  ],
 				  "kernels": [
 					{
 					  "features": "Plain",
-					  "fee": "7000000",
+					  "fee": "70000",
 					  "lock_height": "0",
 					  "excess": "000000000000000000000000000000000000000000000000000000000000000000",
 					  "excess_sig": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
@@ -1554,21 +1899,31 @@ pub trait OwnerRpcV3 {
 				}
 			  },
 			  "amount": "2000000000",
-			  "fee": "7000000",
+			  "fee": "70000",
 			  "height": "5",
 			  "lock_height": "0",
+			  "ttl_cutoff_height": null,
 			  "coin_type": "mwc",
 			  "network_type": "automatedtests",
 			  "participant_data": [
 				{
 				  "id": "0",
-				  "public_blind_excess": "03ad559b009e8231fcc2a06d40b7341322974c9b13a52000ca2462df2de60aba9f",
+				  "public_blind_excess": "0321d743d91cdd8b126cadb76b1b7c6b6073385be37625fea2a8a891354672fc41",
 				  "public_nonce": "031b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
 				  "part_sig": null,
 				  "message": null,
 				  "message_sig": null
+				},
+				{
+				  "id": "1",
+				  "public_blind_excess": "0256ebbe7886197266fbd2d039ec1cb8b551655bf58508dcb5c6a0179e640bafcd",
+				  "public_nonce": "031b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
+				  "part_sig": "8f07ddd5e9f5179cff19486034181ed76505baaad53e5d994064127b56c5841bbd23a1489fb9d4d0bbf66bb600ab9f6326a6c9dbfdb6b8bf8d4f22f97e94fc4e",
+				  "message": null,
+				  "message_sig": null
 				}
-			  ]
+			  ],
+			  "payment_proof": null
 			},
 			"participant_id": 0
 		}
@@ -1596,39 +1951,76 @@ pub trait OwnerRpcV3 {
 		"params": {
 			"token": "d202964900000000d302964900000000d402964900000000d502964900000000",
 			"slate": {
-			  "amount": "200000000",
-			  "coin_type": "mwc",
-			  "compact_slate": true,
-			  "fee": "8000000",
-			  "height": "4",
-			  "id": "0436430c-2b02-624c-2032-570501212b01",
-			  "lock_height": "0",
-			  "network_type": "automatedtests",
+			  "version_info": {
+				"version": 3,
+				"orig_version": 3,
+				"block_header_version": 2
+			  },
 			  "num_participants": 2,
+			  "id": "0436430c-2b02-624c-2032-570501212b01",
+			  "tx": {
+				"offset": "97e0fccd0b805d10065a4f8ca46aa6cc73f0962e829c7f13836e2c8371da6293",
+				"body": {
+				  "inputs": [
+					{
+					  "features": "Coinbase",
+					  "commit": "098778ce2243fa34e5876c8cb7f6dbbbd6a5649c1561973a807a6811941c12363c"
+					},
+					{
+					  "features": "Coinbase",
+					  "commit": "0910c1752100733bae49e877286835aab76d5856ef8139b6c6e3f51798aa461b03"
+					}
+				  ],
+				  "outputs": [
+					{
+					  "features": "Plain",
+					  "commit": "082967b3fe580cd110355010ef45450314fb067720db01b0e6873bb083d76708c9",
+					  "proof": "828bb24121aa0332c872062a42a8333c3ef81f8ae37d24053d953217368b3cada90410a50509a0b9fcbb5aded41397fc00ca1ff5acdac20d48afb0a3281d21e7026d32fdc6c5157461a35f98a809ffa09187c1e170ea24652ad213b7e4c9878654ac3dd9a8915eaf742db53182fcb42d2d341fbdfe8bd31bd001f4ff2c1ca9f9b1531da29137214f211edb7a5eb8f494cb8945f8527dd25bf7e698515043db4249540720008a708db5342230d05b069c094688ccb7c07d4a4a2293ea76cf999c555dc0ddc757891c360db1901bbb4dc20cae997f875f8de482d8160e05d60f9b0135e0fc313d8f953db78f1ea252449dd81cfa22dd895512ed39d566f0924542b543d25fc9fc7a819d228f3b0ee5e381f088f54893e86437dafc49dd923b3e6dff956ca843f951910379531fac9bb5fd01a182dd32a4c597f92da3c01af37cb9b0ec984500884438e74e54d7e76fa1ae7241d5050b13376310b24761634a6f6eb7cf000082f50ed7c1899d7918023d4f877586f964932a7af72e7a4984ddecfdd1921a2e1b80b00d6bd2e64a3f4cb6915a27a8d17a69d163cf45220a13fcddd15dc2bb91ae4f1b6a67224ab3b23e8d7d785df178ec78a84cf42cea086426f563822c8a4271a0b89bb21f84b643dbf1de21b6395039d673a376492767199fa36ccd9a13628ce61695424091acc16059450d59bc59fa7879e7306f5727217211b0264a6a560f886d520e41406ef45b1668805b88d246c5b2ca5a1762042c85be34fcd420ac3843f32236d079b4bd57d6b8d8013d9d18f8efb55e8e443cd9e1af9b144e7a56c8c6be0138af3b4a6c99bee9109bed2bce2e5145e736b125a2ec19aaf3fff713f6897fdd4158ce2ab04706b062ca2847bf70259c0fc4b0d390dc7fdaf0362047f775a912bd22da9d40f04d9790bcd5ece4b36b74c6c340b48c2926b916e8a9"
+					},
+					{
+					  "features": "Plain",
+					  "commit": "0989d52e17cd07b2252e4317a5e2f92f74ead54e9baaad4b12d766c141f626dad3",
+					  "proof": "6f9368ccc85c67cbe63c343816667d60dd756619f6c7a531c6086183c74be557974e535d82f3a59bacc2bba17393266bee8e2853d2b6522b1320900e55ec4eaa06d9c3da0242fbf3269af9b7988e3004dc6dfefcede0405d7c8fd43e1b7312d2c36a71bcfe3ce478b1f364d7cbb077cb990115e0d24b3873c3d7c3eb7111ce2a37b595edd2b44990dc96c4a56feb1bb9f598335d95e35d3025ca8282e340f3795a7a07b90329b5f5563fa48fe666827c140f5f8031e8d251e5ab0dff1c28437ed4013a39c7c61e34fbb34830e48ff2362443c2350bbe2fdc75f17f67a0285dd886041832957c0e62926bed15aeb2736387b3f89a15a624133eff824f5ad6c6a6680daabfb796760cada8bf9f91d1dbacfc2404c96cddd01860eb2572d64955d476ed976ae56c34fb2ada8f0e39086c772e951c0008d8c2e354681e69184106bc2d48680767b8b0ffb8ff3fe9e1b12f359a313678cc87413cc04b389eecd8ce52ed0702c48b39cde55a883298eed487ea7d747d7f638ea65fd31f4b38dd611d4e60d5e790425f8bc09f3b26b845a37c4525d166a7af7aa0f32590dc843362a783f937033f0be33337367328ce7b9ad7a06ac1c752019d761c8e34e3668cfa75dfdb0a4508eb594ac022f15a40a8722d6c7a6ccd13b6d1f37fe8a173b27cc4918c88b58a8604004624ce32100ae5784fd67d68dce8e42bf9826d1d1f7335b5e972536973c358ba12c80efc5798a6276d813a47e9f3d1e4a84fbf4acc1f26d916babd632077cd1df97e23fbf03b82621f8a0fc461e7b2df4299f987bb87fcfab202c80b79d3c0f572d3cd2bc9afde75e609522fe10bb7a33d2d9b6402a425becfc336a99b74c7c0f3a34f894a76f6ac246e72e74ff9acd06c6ab703d4f183b49143e7748652493396db021a3b3d7926196ec3fa55006697f0a025471eeb4e97fc5f854fb4"
+					}
+				  ],
+				  "kernels": [
+					{
+					  "features": "Plain",
+					  "fee": "70000",
+					  "lock_height": "0",
+					  "excess": "000000000000000000000000000000000000000000000000000000000000000000",
+					  "excess_sig": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+					}
+				  ]
+				}
+			  },
+			  "amount": "2000000000",
+			  "fee": "70000",
+			  "height": "5",
+			  "lock_height": "0",
+			  "ttl_cutoff_height": null,
+			  "coin_type": "mwc",
+			  "network_type": "automatedtests",
 			  "participant_data": [
 				{
 				  "id": "0",
-				  "message": "my message",
-				  "message_sig": "8f07ddd5e9f5179cff19486034181ed76505baaad53e5d994064127b56c5841b7f9d23b4293ae333244716b93f8c85153042fe7e3375eab56ceccb786c66c917",
-				  "part_sig": null,
 				  "public_blind_excess": "02e89cce4499ac1e9bb498dab9e3fab93cc40cd3d26c04a0292e00f4bf272499ec",
-				  "public_nonce": "031b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f"
+				  "public_nonce": "031b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
+				  "part_sig": null,
+				  "message": null,
+				  "message_sig": null
+				},
+				{
+				  "id": "1",
+				  "public_blind_excess": "02e3c128e436510500616fef3f9a22b15ca015f407c8c5cf96c9059163c873828f",
+				  "public_nonce": "031b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
+				  "part_sig": "8f07ddd5e9f5179cff19486034181ed76505baaad53e5d994064127b56c5841bc55e87a5a5316a4ca06dac37f29a9d99cb5a85d60e6799e24db155a6d257f2c3",
+				  "message": null,
+				  "message_sig": null
 				}
 			  ],
-			  "ttl_cutoff_height": null,
-			  "tx": {
-				"body": {
-				  "inputs": [],
-				  "kernels": [],
-				  "outputs": []
-				},
-				"offset": "0000000000000000000000000000000000000000000000000000000000000000"
-			  },
-			  "version_info": {
-				"block_header_version": 2,
-				"orig_version": 3,
-				"version": 3
-			  }
+			  "payment_proof": null,
+			  "compact_slate": true
 			},
 			"participant_id": 0
 		}
@@ -1655,7 +2047,7 @@ pub trait OwnerRpcV3 {
 		"id": 1,
 		"params": {
 			"token": "d202964900000000d302964900000000d402964900000000d502964900000000",
-			"slate": "BEGINSLATEPACK. 78D5yXBmC2t4fQ5 ZNwtM3YncAH1bZZ 19fotVi4TM2mY7E AbDHZVyiX6zhNFW UZmyL5AbufF5kyP Q6ekjrhm5J5R7wv r4cdUTpbttyytAf p6x6M8SSoTT5qSP YwbhBta78KtSz6J 9rx8xisfw7T2Rh1 W2nRpB6TCnS8h15 ArsUfK6ppY8ZCsW Ny2gxC7jQJj7yWi 72j514HZwSs7qbX 8BvCWH7f2k29K7E 8mM4gv2fYkbbaUT hv9z4oU3ixnocFd YrYr25PNyp6n5ar JPCbXNGZV82zJZh WTXZ4XNY17jJc5S Y6pS8MNGB1EjG2H 1gqBANTaTwrkLXE 5N42xskNEhtAFwp RqcZaEzcEgtCadU wrz5ba8F3Aa3g9n Fm9XbHGD3qJsbCu X7dg5eunEvubDpP nbqXeZsGu4eMBhJ aEw9LN4FiTxZZKv D7rQJM67UcH44ou Hx4B5pRVd7bbopf BGmG23uwhh9ASUU 5vx2NkGGH8coRUW vJnKsxB2DNKdv3V ZhJPRq98QtFqTw8 ZpHj3XCYsxzrZ6D MeZXNmFC1BFR7ew zCRobkFFVvXiZ56 NoKqFxVydSzyPVw 2Sy9y1yFxXnWaZz 9ji1oUQQVSSozjS M42WhZaf8rHEGSs jkL4fBrZ12oBaNN K2KUbiHdngtS4bd r12QgT2nPamqizj au8yMNqHLhYFC2A R89a38gbJtwaFrX x4KVqRyXXYTijFu dXfrgB4A39ePyQr ZrPoBmcp4AHDUdf yGmfX83rLVtednY dVULZ63TNTzC393 CDffkNxSt3JKjoV GVTv4BMxSu4YDcv YEvBkoVkdABYkyH M8SKCeLgHMfYRM7 GHcKPauzo636oR5 JjZndjphUfPUpAR Ejj4UAdYqDWvkPV YnbfUHrYjsdszmB 2TAWSyNk6npe1h7 HKwnddyWJzxm1DE WgEVTLCTb2qsMm1 8viMY1UsdYYfMiy 1ytoqZqAPWwWxR4 qHEFYhU63Aq2pjm 4KiLVtkr1LNygFb eFCb6ZeVqu9xKGT 71NnR5j7B5sGuKm YSfX8LopuHV7Ewk aBdrtxpkSzQfr7d 8x6GZPh2pxPg9xW UywhYxDoRbts1Q9 D4m63djAfA9jPYu MEQWiDhnDf1v4CD s7CcYyiyi3MX1Gk JbHyBLaKfkNyA6p e6LWmFm5dJusfco Ej2CyYyC632fE8Z PfxWgiCNEphe1kX W7F529X8NRVKEj8 qUccuviVC7GR94q EecQ8hVK1TbrTAQ MM1QYFxSTrA1qEg PTvKdwxAs1Qb6Ej 8Jkb7nrXALDzSct edf6i5QygNRnZup VYKdBeznoSYpG7D rjTPQJBNLtJ4t46 7sD2FZL5edzb4Ah LZ3zPmpXeLDemU2 NJ6qRXJbPpZQbWW hZ3rFMd4UMfm2Zc BVrfgjeqskCVAtu 6hvxm9eY91xuYzu JWMQUYSZWENQqcU mfd6RgrPFH7wtpm cB4Sv1o9C6LXidR v2srdppm3gTQyMV 9V5NXFykMbqpcJX iWrDVwWi2DELt1P N4NvdkdTxq6LNup okimDBoCYKbH4Va zYgzdJeZ872Jp3M Mg4qUGLFd8SHZED PJsx7B7jmZ62fPq UAi39HU8nRH5GYS y2iZB2rH8j8GD4Q hZ5wUSSi7jq46WZ 4KVY6iuCpLrgYwU Hn6DCbNVmNrNK9t bSBXEJQYqbXkHwQ bTccv3LJ3b5dtEa NzwvwUv833FdpxK hvh5e6zd2Gph7Ms ELhd19sPYfvFmWH RvqWrYgbdUjs7Rf WEeM998zqL7RjM2 trmizdfVMjxCrKk pp94TnVyyPfDBgE LtYwquWnzsjUDqh 8Wm9cV1dcAzuZyr pDsqQ5i89vieieN ZAtqhJb1agE6XC3 zwzVAdMuGvLLZVf MB2XrtWWcRxks9H AvqgVUxtRrS8e8f tNTw5aJxP8fJksZ UXXq68BGcV9wt3w T8NoAetqxKeL22c QyFg1VHoeNHczML NtY49ip3LKQ1vL6 yKrjAQ12TY7vZVj f3DnAHFDb5DeA6t RYwnhCamBubygiK KvYYTV5Y8RDW551 Xqp2kmWKr6tBrJ2 QBVgP4G5JcWrCRp jgR4Dq3crmnR9o4 5vgT5UFrLYydsYX 5NWKCdkkJ66KVPE cEgpqYo5eBoyade fSgXhv4CvRVYtk2 HQRcjbUVrFS2KJ1 RdJuxr8dY6QgihK ZNwCqDQHRx3NCGv aW2V2QzAqbSMQsK cnuZUYwWFZ9nZWs kD8uxYre9jwe9Wp DNpP8iB3AWuP1Kx AUu2Hu4c3PnXSi5 uDPUGmDjcWtUxUv pUj3yNE1XzBJxPH nqstVEP5PqLjUAr 8afecWyaCeNaXq3 KtmWe8fzyEYQ7TJ QSe5QKYAKjUfiCE 4zJofoamEthP9LE wwwXDGpSq8sUb8Y owWi6BVY6MCTCX6 yixBxPgWrtqSYwk BUi5wNA7ybCtMY5 a17ovnwkSbrCoZD dyHCSYTrs7zq5jP FNRK. ENDSLATEPACK.",
+			"slate": "BEGINSLATEPACK. 2YfzS93kwhLYEnW AXvVuaVmtsXLxJk FDvL8ggDyVdS63y KgmcGcBikR93k5m Ay32tJQQUKEXpS4 n14D2L3Dy73Lhkv izQNRW1M2Ff6X7N BApUkLZ7SjKLHci 4DnN8fbx2DctVBF XUBisbYhPfq7wvU r6EmoULdWbHn7k7 qTqLWnWK3J8fxiC aKzVgq8eyufYT9J gsxhK8dBeQsP3aL Jy3RezBSuyeWsoP SsBGDSCMCg3UXdM hThLSeaLrQeRLqy CD7HKW4gFV. ENDSLATEPACK.",
 			"participant_id": 0
 		}
 	}
@@ -1694,9 +2086,9 @@ pub trait OwnerRpcV3 {
 			"token": "d202964900000000d302964900000000d402964900000000d502964900000000",
 			"slate": {
 			  "version_info": {
-				"version": 2,
+				"version": 3,
 				"orig_version": 3,
-				"block_header_version": 1
+				"block_header_version": 2
 			  },
 			  "num_participants": 2,
 			  "id": "0436430c-2b02-624c-2032-570501212b00",
@@ -1721,14 +2113,14 @@ pub trait OwnerRpcV3 {
 					},
 					{
 					  "features": "Plain",
-					  "commit": "096e1669267c22ecb38c466d73b8578261d8e91c14dd66702dd5bf34f4232e10db",
-					  "proof": "7d567b0895a1103d19446929da8b98f2086819507ddce4b9dbb5ce6327107744e74aba59ef1834937da1b86eb7c1c1b0bc11d1c5d5ec79d25bc1e52aed1656f60d46f6878ba5ca8639efdbb9203e378e91171c11527c4a34713f06dc22f58ca4a08e68d83ff897e61cfc145fe376fa428b55e25cf20d15f10b9054778229798b30fb4e45d817a5053b682dcf591481a3c8174cfbba81e31aa525d5b884ca7a016713178f26c0fe8ae1f88b5382f8e70c4d91fb3828c0f307d828aa028281d3551525e68d20827ab0e6785c6b5747e895dcd38429b44e62b7f6c1c921d87ae954a9dd6e967ac52e6cd13a1d4bb2f1434da25a0723ef9c869cc573019577552dd0e0f808f8cc57723b041320025f6433779fe907998a4ec7606bf884b2199253b502065bed8e0625c2df858d6508c1aa44deddc68d06d00d81e97720e23e15a3464ed4733fc547e9fb772e563a1dbcd27ac55e40f674f9006e7dd4465444f3eb7527cb01905dee69a51cf2fc1810c861dd0834e7649d594c3e1740d85343a6b63c8a9e0a0f63059031899b38dfd9a192034d54029bd35e683ccab46282519b26cae20d398b754357abe1cf0370890f2897b5d8ada4fb3da777a8f8f1daa4197a380e6734504117dd2a92ea1917f174c44c59e0b50c6b7a5f9eb14e6d96cb6b3e5dbcb3d0eaf0e4aac1b6616d674bb708b7559e37de608e8a828bee7f25f627e2f06d9a87e8d651ade39e1e65db7204b94abc0b7ca6fdd75aadeeac6a876b6297e38039734ebdfa9a555152b4293cb00e423a66d64f827afa4748dd6fdc1dc33332bffb820dacbf5a6d347042db985bbd9cf476dceb45d6978035ba03d25612243fc164c0a902017ce7ffd632d041fa3c56554739e78c6d725ecbfdaa0739d3649239fb53294b7a46ee6ed403bf3815f6c78f06a8ca4e3c9b066234f7574fb6ea8f17d199"
+					  "commit": "0989d52e17cd07b2252e4317a5e2f92f74ead54e9baaad4b12d766c141f626dad3",
+					  "proof": "6f9368ccc85c67cbe63c343816667d60dd756619f6c7a531c6086183c74be557974e535d82f3a59bacc2bba17393266bee8e2853d2b6522b1320900e55ec4eaa06d9c3da0242fbf3269af9b7988e3004dc6dfefcede0405d7c8fd43e1b7312d2c36a71bcfe3ce478b1f364d7cbb077cb990115e0d24b3873c3d7c3eb7111ce2a37b595edd2b44990dc96c4a56feb1bb9f598335d95e35d3025ca8282e340f3795a7a07b90329b5f5563fa48fe666827c140f5f8031e8d251e5ab0dff1c28437ed4013a39c7c61e34fbb34830e48ff2362443c2350bbe2fdc75f17f67a0285dd886041832957c0e62926bed15aeb2736387b3f89a15a624133eff824f5ad6c6a6680daabfb796760cada8bf9f91d1dbacfc2404c96cddd01860eb2572d64955d476ed976ae56c34fb2ada8f0e39086c772e951c0008d8c2e354681e69184106bc2d48680767b8b0ffb8ff3fe9e1b12f359a313678cc87413cc04b389eecd8ce52ed0702c48b39cde55a883298eed487ea7d747d7f638ea65fd31f4b38dd611d4e60d5e790425f8bc09f3b26b845a37c4525d166a7af7aa0f32590dc843362a783f937033f0be33337367328ce7b9ad7a06ac1c752019d761c8e34e3668cfa75dfdb0a4508eb594ac022f15a40a8722d6c7a6ccd13b6d1f37fe8a173b27cc4918c88b58a8604004624ce32100ae5784fd67d68dce8e42bf9826d1d1f7335b5e972536973c358ba12c80efc5798a6276d813a47e9f3d1e4a84fbf4acc1f26d916babd632077cd1df97e23fbf03b82621f8a0fc461e7b2df4299f987bb87fcfab202c80b79d3c0f572d3cd2bc9afde75e609522fe10bb7a33d2d9b6402a425becfc336a99b74c7c0f3a34f894a76f6ac246e72e74ff9acd06c6ab703d4f183b49143e7748652493396db021a3b3d7926196ec3fa55006697f0a025471eeb4e97fc5f854fb4"
 					}
 				  ],
 				  "kernels": [
 					{
 					  "features": "Plain",
-					  "fee": "7000000",
+					  "fee": "70000",
 					  "lock_height": "0",
 					  "excess": "000000000000000000000000000000000000000000000000000000000000000000",
 					  "excess_sig": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
@@ -1737,15 +2129,16 @@ pub trait OwnerRpcV3 {
 				}
 			  },
 			  "amount": "2000000000",
-			  "fee": "7000000",
+			  "fee": "70000",
 			  "height": "5",
 			  "lock_height": "0",
+			  "ttl_cutoff_height": null,
 			  "coin_type": "mwc",
 			  "network_type": "automatedtests",
 			  "participant_data": [
 				{
 				  "id": "0",
-				  "public_blind_excess": "03ad559b009e8231fcc2a06d40b7341322974c9b13a52000ca2462df2de60aba9f",
+				  "public_blind_excess": "0321d743d91cdd8b126cadb76b1b7c6b6073385be37625fea2a8a891354672fc41",
 				  "public_nonce": "031b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
 				  "part_sig": null,
 				  "message": null,
@@ -1755,11 +2148,12 @@ pub trait OwnerRpcV3 {
 				  "id": "1",
 				  "public_blind_excess": "0256ebbe7886197266fbd2d039ec1cb8b551655bf58508dcb5c6a0179e640bafcd",
 				  "public_nonce": "031b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
-				  "part_sig": "8f07ddd5e9f5179cff19486034181ed76505baaad53e5d994064127b56c5841b9a1789a4e65def9f7d1aa4415b7bbca3defd6a6446bd699dccb1200748aae9f1",
+				  "part_sig": "8f07ddd5e9f5179cff19486034181ed76505baaad53e5d994064127b56c5841bbd23a1489fb9d4d0bbf66bb600ab9f6326a6c9dbfdb6b8bf8d4f22f97e94fc4e",
 				  "message": null,
 				  "message_sig": null
 				}
-			  ]
+			  ],
+			  "payment_proof": null
 			}
 		}
 	}
@@ -1767,79 +2161,81 @@ pub trait OwnerRpcV3 {
 	# ,
 	# r#"
 	{
-		"jsonrpc": "2.0",
-		"id": 1,
-		"result": {
+	  "id": 1,
+	  "jsonrpc": "2.0",
+	  "result": {
 		"Ok": {
-			  "amount": "2000000000",
-			  "fee": "7000000",
-			  "height": "5",
-			  "id": "0436430c-2b02-624c-2032-570501212b00",
-			  "lock_height": "0",
-			  "coin_type": "mwc",
-			  "network_type": "automatedtests",
-			  "num_participants": 2,
-			  "participant_data": [
+		  "amount": "2000000000",
+		  "coin_type": "mwc",
+		  "fee": "70000",
+		  "height": "5",
+		  "id": "0436430c-2b02-624c-2032-570501212b00",
+		  "lock_height": "0",
+		  "network_type": "automatedtests",
+		  "num_participants": 2,
+		  "participant_data": [
+			{
+			  "id": "0",
+			  "message": null,
+			  "message_sig": null,
+			  "part_sig": "8f07ddd5e9f5179cff19486034181ed76505baaad53e5d994064127b56c5841b2a583da5028b12519136554f860b1c773d0160fd15f6f62687cd7b8d852e1831",
+			  "public_blind_excess": "0321d743d91cdd8b126cadb76b1b7c6b6073385be37625fea2a8a891354672fc41",
+			  "public_nonce": "031b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f"
+			},
+			{
+			  "id": "1",
+			  "message": null,
+			  "message_sig": null,
+			  "part_sig": "8f07ddd5e9f5179cff19486034181ed76505baaad53e5d994064127b56c5841bbd23a1489fb9d4d0bbf66bb600ab9f6326a6c9dbfdb6b8bf8d4f22f97e94fc4e",
+			  "public_blind_excess": "0256ebbe7886197266fbd2d039ec1cb8b551655bf58508dcb5c6a0179e640bafcd",
+			  "public_nonce": "031b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f"
+			}
+		  ],
+		  "payment_proof": null,
+		  "ttl_cutoff_height": null,
+		  "tx": {
+			"body": {
+			  "inputs": [
 				{
-				  "id": "0",
-				  "message": null,
-				  "message_sig": null,
-				  "part_sig": "8f07ddd5e9f5179cff19486034181ed76505baaad53e5d994064127b56c5841bc643703a6c817f7ed81ddff03a6fdd1d55ba27819a2dd19d0a456be257c82956",
-				  "public_blind_excess": "03ad559b009e8231fcc2a06d40b7341322974c9b13a52000ca2462df2de60aba9f",
-				  "public_nonce": "031b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f"
+				  "commit": "098778ce2243fa34e5876c8cb7f6dbbbd6a5649c1561973a807a6811941c12363c",
+				  "features": "Coinbase"
 				},
 				{
-				  "id": "1",
-				  "message": null,
-				  "message_sig": null,
-				  "part_sig": "8f07ddd5e9f5179cff19486034181ed76505baaad53e5d994064127b56c5841b9a1789a4e65def9f7d1aa4415b7bbca3defd6a6446bd699dccb1200748aae9f1",
-				  "public_blind_excess": "0256ebbe7886197266fbd2d039ec1cb8b551655bf58508dcb5c6a0179e640bafcd",
-				  "public_nonce": "031b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f"
+				  "commit": "0910c1752100733bae49e877286835aab76d5856ef8139b6c6e3f51798aa461b03",
+				  "features": "Coinbase"
 				}
 			  ],
-			  "tx": {
-				"body": {
-				  "inputs": [
-					{
-					  "commit": "098778ce2243fa34e5876c8cb7f6dbbbd6a5649c1561973a807a6811941c12363c",
-					  "features": "Coinbase"
-					},
-					{
-					  "commit": "0910c1752100733bae49e877286835aab76d5856ef8139b6c6e3f51798aa461b03",
-					  "features": "Coinbase"
-					}
-				  ],
-				  "kernels": [
-					{
-					  "excess": "08b3b8b83c622f630141a66c9cad96e19c78f745e4e2ddea85439f05d14a404640",
-					  "excess_sig": "66074d25a751c4743342c90ad8ead9454daa00d9b9aed29bca321036d16c4b4d1f1ac30ec6809c5e1a983a83af0deb0635b892e5e0ea3a3bd7f68be99f721348",
-					  "features": "Plain",
-					  "fee": "7000000",
-					  "lock_height": "0"
-					}
-				  ],
-				  "outputs": [
-					{
-					  "commit": "082967b3fe580cd110355010ef45450314fb067720db01b0e6873bb083d76708c9",
-					  "features": "Plain",
-					  "proof": "828bb24121aa0332c872062a42a8333c3ef81f8ae37d24053d953217368b3cada90410a50509a0b9fcbb5aded41397fc00ca1ff5acdac20d48afb0a3281d21e7026d32fdc6c5157461a35f98a809ffa09187c1e170ea24652ad213b7e4c9878654ac3dd9a8915eaf742db53182fcb42d2d341fbdfe8bd31bd001f4ff2c1ca9f9b1531da29137214f211edb7a5eb8f494cb8945f8527dd25bf7e698515043db4249540720008a708db5342230d05b069c094688ccb7c07d4a4a2293ea76cf999c555dc0ddc757891c360db1901bbb4dc20cae997f875f8de482d8160e05d60f9b0135e0fc313d8f953db78f1ea252449dd81cfa22dd895512ed39d566f0924542b543d25fc9fc7a819d228f3b0ee5e381f088f54893e86437dafc49dd923b3e6dff956ca843f951910379531fac9bb5fd01a182dd32a4c597f92da3c01af37cb9b0ec984500884438e74e54d7e76fa1ae7241d5050b13376310b24761634a6f6eb7cf000082f50ed7c1899d7918023d4f877586f964932a7af72e7a4984ddecfdd1921a2e1b80b00d6bd2e64a3f4cb6915a27a8d17a69d163cf45220a13fcddd15dc2bb91ae4f1b6a67224ab3b23e8d7d785df178ec78a84cf42cea086426f563822c8a4271a0b89bb21f84b643dbf1de21b6395039d673a376492767199fa36ccd9a13628ce61695424091acc16059450d59bc59fa7879e7306f5727217211b0264a6a560f886d520e41406ef45b1668805b88d246c5b2ca5a1762042c85be34fcd420ac3843f32236d079b4bd57d6b8d8013d9d18f8efb55e8e443cd9e1af9b144e7a56c8c6be0138af3b4a6c99bee9109bed2bce2e5145e736b125a2ec19aaf3fff713f6897fdd4158ce2ab04706b062ca2847bf70259c0fc4b0d390dc7fdaf0362047f775a912bd22da9d40f04d9790bcd5ece4b36b74c6c340b48c2926b916e8a9"
-					},
-					{
-					  "commit": "096e1669267c22ecb38c466d73b8578261d8e91c14dd66702dd5bf34f4232e10db",
-					  "features": "Plain",
-					  "proof": "7d567b0895a1103d19446929da8b98f2086819507ddce4b9dbb5ce6327107744e74aba59ef1834937da1b86eb7c1c1b0bc11d1c5d5ec79d25bc1e52aed1656f60d46f6878ba5ca8639efdbb9203e378e91171c11527c4a34713f06dc22f58ca4a08e68d83ff897e61cfc145fe376fa428b55e25cf20d15f10b9054778229798b30fb4e45d817a5053b682dcf591481a3c8174cfbba81e31aa525d5b884ca7a016713178f26c0fe8ae1f88b5382f8e70c4d91fb3828c0f307d828aa028281d3551525e68d20827ab0e6785c6b5747e895dcd38429b44e62b7f6c1c921d87ae954a9dd6e967ac52e6cd13a1d4bb2f1434da25a0723ef9c869cc573019577552dd0e0f808f8cc57723b041320025f6433779fe907998a4ec7606bf884b2199253b502065bed8e0625c2df858d6508c1aa44deddc68d06d00d81e97720e23e15a3464ed4733fc547e9fb772e563a1dbcd27ac55e40f674f9006e7dd4465444f3eb7527cb01905dee69a51cf2fc1810c861dd0834e7649d594c3e1740d85343a6b63c8a9e0a0f63059031899b38dfd9a192034d54029bd35e683ccab46282519b26cae20d398b754357abe1cf0370890f2897b5d8ada4fb3da777a8f8f1daa4197a380e6734504117dd2a92ea1917f174c44c59e0b50c6b7a5f9eb14e6d96cb6b3e5dbcb3d0eaf0e4aac1b6616d674bb708b7559e37de608e8a828bee7f25f627e2f06d9a87e8d651ade39e1e65db7204b94abc0b7ca6fdd75aadeeac6a876b6297e38039734ebdfa9a555152b4293cb00e423a66d64f827afa4748dd6fdc1dc33332bffb820dacbf5a6d347042db985bbd9cf476dceb45d6978035ba03d25612243fc164c0a902017ce7ffd632d041fa3c56554739e78c6d725ecbfdaa0739d3649239fb53294b7a46ee6ed403bf3815f6c78f06a8ca4e3c9b066234f7574fb6ea8f17d199"
-					}
-				  ]
+			  "kernels": [
+				{
+				  "excess": "09bbe0e251ebd77edd17c6407778e816112433a31eed6a740278d4471fcacaee97",
+				  "excess_sig": "66074d25a751c4743342c90ad8ead9454daa00d9b9aed29bca321036d16c4b4de77bdeeda144e7214d2dc10587b6bbda63a729d913adafe6141d9e8604c31480",
+				  "features": "Plain",
+				  "fee": "70000",
+				  "lock_height": "0"
+				}
+			  ],
+			  "outputs": [
+				{
+				  "commit": "082967b3fe580cd110355010ef45450314fb067720db01b0e6873bb083d76708c9",
+				  "features": "Plain",
+				  "proof": "828bb24121aa0332c872062a42a8333c3ef81f8ae37d24053d953217368b3cada90410a50509a0b9fcbb5aded41397fc00ca1ff5acdac20d48afb0a3281d21e7026d32fdc6c5157461a35f98a809ffa09187c1e170ea24652ad213b7e4c9878654ac3dd9a8915eaf742db53182fcb42d2d341fbdfe8bd31bd001f4ff2c1ca9f9b1531da29137214f211edb7a5eb8f494cb8945f8527dd25bf7e698515043db4249540720008a708db5342230d05b069c094688ccb7c07d4a4a2293ea76cf999c555dc0ddc757891c360db1901bbb4dc20cae997f875f8de482d8160e05d60f9b0135e0fc313d8f953db78f1ea252449dd81cfa22dd895512ed39d566f0924542b543d25fc9fc7a819d228f3b0ee5e381f088f54893e86437dafc49dd923b3e6dff956ca843f951910379531fac9bb5fd01a182dd32a4c597f92da3c01af37cb9b0ec984500884438e74e54d7e76fa1ae7241d5050b13376310b24761634a6f6eb7cf000082f50ed7c1899d7918023d4f877586f964932a7af72e7a4984ddecfdd1921a2e1b80b00d6bd2e64a3f4cb6915a27a8d17a69d163cf45220a13fcddd15dc2bb91ae4f1b6a67224ab3b23e8d7d785df178ec78a84cf42cea086426f563822c8a4271a0b89bb21f84b643dbf1de21b6395039d673a376492767199fa36ccd9a13628ce61695424091acc16059450d59bc59fa7879e7306f5727217211b0264a6a560f886d520e41406ef45b1668805b88d246c5b2ca5a1762042c85be34fcd420ac3843f32236d079b4bd57d6b8d8013d9d18f8efb55e8e443cd9e1af9b144e7a56c8c6be0138af3b4a6c99bee9109bed2bce2e5145e736b125a2ec19aaf3fff713f6897fdd4158ce2ab04706b062ca2847bf70259c0fc4b0d390dc7fdaf0362047f775a912bd22da9d40f04d9790bcd5ece4b36b74c6c340b48c2926b916e8a9"
 				},
-				"offset": "d202964900000000d302964900000000d402964900000000d502964900000000"
-			  },
-			  "version_info": {
-				"block_header_version": 1,
-				"orig_version": 3,
-				"version": 2
-			  }
-			}
+				{
+				  "commit": "0989d52e17cd07b2252e4317a5e2f92f74ead54e9baaad4b12d766c141f626dad3",
+				  "features": "Plain",
+				  "proof": "6f9368ccc85c67cbe63c343816667d60dd756619f6c7a531c6086183c74be557974e535d82f3a59bacc2bba17393266bee8e2853d2b6522b1320900e55ec4eaa06d9c3da0242fbf3269af9b7988e3004dc6dfefcede0405d7c8fd43e1b7312d2c36a71bcfe3ce478b1f364d7cbb077cb990115e0d24b3873c3d7c3eb7111ce2a37b595edd2b44990dc96c4a56feb1bb9f598335d95e35d3025ca8282e340f3795a7a07b90329b5f5563fa48fe666827c140f5f8031e8d251e5ab0dff1c28437ed4013a39c7c61e34fbb34830e48ff2362443c2350bbe2fdc75f17f67a0285dd886041832957c0e62926bed15aeb2736387b3f89a15a624133eff824f5ad6c6a6680daabfb796760cada8bf9f91d1dbacfc2404c96cddd01860eb2572d64955d476ed976ae56c34fb2ada8f0e39086c772e951c0008d8c2e354681e69184106bc2d48680767b8b0ffb8ff3fe9e1b12f359a313678cc87413cc04b389eecd8ce52ed0702c48b39cde55a883298eed487ea7d747d7f638ea65fd31f4b38dd611d4e60d5e790425f8bc09f3b26b845a37c4525d166a7af7aa0f32590dc843362a783f937033f0be33337367328ce7b9ad7a06ac1c752019d761c8e34e3668cfa75dfdb0a4508eb594ac022f15a40a8722d6c7a6ccd13b6d1f37fe8a173b27cc4918c88b58a8604004624ce32100ae5784fd67d68dce8e42bf9826d1d1f7335b5e972536973c358ba12c80efc5798a6276d813a47e9f3d1e4a84fbf4acc1f26d916babd632077cd1df97e23fbf03b82621f8a0fc461e7b2df4299f987bb87fcfab202c80b79d3c0f572d3cd2bc9afde75e609522fe10bb7a33d2d9b6402a425becfc336a99b74c7c0f3a34f894a76f6ac246e72e74ff9acd06c6ab703d4f183b49143e7748652493396db021a3b3d7926196ec3fa55006697f0a025471eeb4e97fc5f854fb4"
+				}
+			  ]
+			},
+			"offset": "d202964900000000d302964900000000d402964900000000d502964900000000"
+		  },
+		  "version_info": {
+			"block_header_version": 2,
+			"orig_version": 3,
+			"version": 3
+		  }
 		}
+	  }
 	}
 	# "#
 	# , true, 5, true, true, false, false, false);
@@ -1882,14 +2278,14 @@ pub trait OwnerRpcV3 {
 					},
 					{
 					  "features": "Plain",
-					  "commit": "096e1669267c22ecb38c466d73b8578261d8e91c14dd66702dd5bf34f4232e10db",
-					  "proof": "7d567b0895a1103d19446929da8b98f2086819507ddce4b9dbb5ce6327107744e74aba59ef1834937da1b86eb7c1c1b0bc11d1c5d5ec79d25bc1e52aed1656f60d46f6878ba5ca8639efdbb9203e378e91171c11527c4a34713f06dc22f58ca4a08e68d83ff897e61cfc145fe376fa428b55e25cf20d15f10b9054778229798b30fb4e45d817a5053b682dcf591481a3c8174cfbba81e31aa525d5b884ca7a016713178f26c0fe8ae1f88b5382f8e70c4d91fb3828c0f307d828aa028281d3551525e68d20827ab0e6785c6b5747e895dcd38429b44e62b7f6c1c921d87ae954a9dd6e967ac52e6cd13a1d4bb2f1434da25a0723ef9c869cc573019577552dd0e0f808f8cc57723b041320025f6433779fe907998a4ec7606bf884b2199253b502065bed8e0625c2df858d6508c1aa44deddc68d06d00d81e97720e23e15a3464ed4733fc547e9fb772e563a1dbcd27ac55e40f674f9006e7dd4465444f3eb7527cb01905dee69a51cf2fc1810c861dd0834e7649d594c3e1740d85343a6b63c8a9e0a0f63059031899b38dfd9a192034d54029bd35e683ccab46282519b26cae20d398b754357abe1cf0370890f2897b5d8ada4fb3da777a8f8f1daa4197a380e6734504117dd2a92ea1917f174c44c59e0b50c6b7a5f9eb14e6d96cb6b3e5dbcb3d0eaf0e4aac1b6616d674bb708b7559e37de608e8a828bee7f25f627e2f06d9a87e8d651ade39e1e65db7204b94abc0b7ca6fdd75aadeeac6a876b6297e38039734ebdfa9a555152b4293cb00e423a66d64f827afa4748dd6fdc1dc33332bffb820dacbf5a6d347042db985bbd9cf476dceb45d6978035ba03d25612243fc164c0a902017ce7ffd632d041fa3c56554739e78c6d725ecbfdaa0739d3649239fb53294b7a46ee6ed403bf3815f6c78f06a8ca4e3c9b066234f7574fb6ea8f17d199"
+					  "commit": "0989d52e17cd07b2252e4317a5e2f92f74ead54e9baaad4b12d766c141f626dad3",
+					  "proof": "6f9368ccc85c67cbe63c343816667d60dd756619f6c7a531c6086183c74be557974e535d82f3a59bacc2bba17393266bee8e2853d2b6522b1320900e55ec4eaa06d9c3da0242fbf3269af9b7988e3004dc6dfefcede0405d7c8fd43e1b7312d2c36a71bcfe3ce478b1f364d7cbb077cb990115e0d24b3873c3d7c3eb7111ce2a37b595edd2b44990dc96c4a56feb1bb9f598335d95e35d3025ca8282e340f3795a7a07b90329b5f5563fa48fe666827c140f5f8031e8d251e5ab0dff1c28437ed4013a39c7c61e34fbb34830e48ff2362443c2350bbe2fdc75f17f67a0285dd886041832957c0e62926bed15aeb2736387b3f89a15a624133eff824f5ad6c6a6680daabfb796760cada8bf9f91d1dbacfc2404c96cddd01860eb2572d64955d476ed976ae56c34fb2ada8f0e39086c772e951c0008d8c2e354681e69184106bc2d48680767b8b0ffb8ff3fe9e1b12f359a313678cc87413cc04b389eecd8ce52ed0702c48b39cde55a883298eed487ea7d747d7f638ea65fd31f4b38dd611d4e60d5e790425f8bc09f3b26b845a37c4525d166a7af7aa0f32590dc843362a783f937033f0be33337367328ce7b9ad7a06ac1c752019d761c8e34e3668cfa75dfdb0a4508eb594ac022f15a40a8722d6c7a6ccd13b6d1f37fe8a173b27cc4918c88b58a8604004624ce32100ae5784fd67d68dce8e42bf9826d1d1f7335b5e972536973c358ba12c80efc5798a6276d813a47e9f3d1e4a84fbf4acc1f26d916babd632077cd1df97e23fbf03b82621f8a0fc461e7b2df4299f987bb87fcfab202c80b79d3c0f572d3cd2bc9afde75e609522fe10bb7a33d2d9b6402a425becfc336a99b74c7c0f3a34f894a76f6ac246e72e74ff9acd06c6ab703d4f183b49143e7748652493396db021a3b3d7926196ec3fa55006697f0a025471eeb4e97fc5f854fb4"
 					}
 				  ],
 				  "kernels": [
 					{
 					  "features": "Plain",
-					  "fee": "7000000",
+					  "fee": "70000",
 					  "lock_height": "0",
 					  "excess": "000000000000000000000000000000000000000000000000000000000000000000",
 					  "excess_sig": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
@@ -1898,7 +2294,7 @@ pub trait OwnerRpcV3 {
 				}
 			  },
 			  "amount": "2000000000",
-			  "fee": "7000000",
+			  "fee": "70000",
 			  "height": "5",
 			  "lock_height": "0",
 			  "ttl_cutoff_height": null,
@@ -1917,7 +2313,7 @@ pub trait OwnerRpcV3 {
 				  "id": "1",
 				  "public_blind_excess": "02e3c128e436510500616fef3f9a22b15ca015f407c8c5cf96c9059163c873828f",
 				  "public_nonce": "031b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
-				  "part_sig": "8f07ddd5e9f5179cff19486034181ed76505baaad53e5d994064127b56c5841bb9128fbee3070329b28c635090138e2b78fe1fbb840117b2f65777508179be0a",
+				  "part_sig": "8f07ddd5e9f5179cff19486034181ed76505baaad53e5d994064127b56c5841bc55e87a5a5316a4ca06dac37f29a9d99cb5a85d60e6799e24db155a6d257f2c3",
 				  "message": null,
 				  "message_sig": null
 				}
@@ -1938,7 +2334,7 @@ pub trait OwnerRpcV3 {
 		  "amount": "2000000000",
 		  "coin_type": "mwc",
 		  "compact_slate": true,
-		  "fee": "7000000",
+		  "fee": "70000",
 		  "height": "5",
 		  "id": "0436430c-2b02-624c-2032-570501212b01",
 		  "lock_height": "0",
@@ -1949,7 +2345,7 @@ pub trait OwnerRpcV3 {
 			  "id": "0",
 			  "message": null,
 			  "message_sig": null,
-			  "part_sig": "8f07ddd5e9f5179cff19486034181ed76505baaad53e5d994064127b56c5841be4f05245454b9681075ed2f92baefea88971d1b8192abdc79d08683e9ef18c98",
+			  "part_sig": "8f07ddd5e9f5179cff19486034181ed76505baaad53e5d994064127b56c5841b2146d6fdeddd778ca38567318cd043670358adfe111b3f7d1fc8adb261f56464",
 			  "public_blind_excess": "02e89cce4499ac1e9bb498dab9e3fab93cc40cd3d26c04a0292e00f4bf272499ec",
 			  "public_nonce": "031b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f"
 			},
@@ -1957,7 +2353,7 @@ pub trait OwnerRpcV3 {
 			  "id": "1",
 			  "message": null,
 			  "message_sig": null,
-			  "part_sig": "8f07ddd5e9f5179cff19486034181ed76505baaad53e5d994064127b56c5841bb9128fbee3070329b28c635090138e2b78fe1fbb840117b2f65777508179be0a",
+			  "part_sig": "8f07ddd5e9f5179cff19486034181ed76505baaad53e5d994064127b56c5841bc55e87a5a5316a4ca06dac37f29a9d99cb5a85d60e6799e24db155a6d257f2c3",
 			  "public_blind_excess": "02e3c128e436510500616fef3f9a22b15ca015f407c8c5cf96c9059163c873828f",
 			  "public_nonce": "031b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f"
 			}
@@ -1979,9 +2375,9 @@ pub trait OwnerRpcV3 {
 			  "kernels": [
 				{
 				  "excess": "09eac5f5872fa5e08e0c29fd900f1b8f77ff3ad1d0d1c46aeb202cbf92363fe0af",
-				  "excess_sig": "66074d25a751c4743342c90ad8ead9454daa00d9b9aed29bca321036d16c4b4d9d03e203295399aab9ea354abcc18cd40170f1739e2bd4799460df8e1f6b4ba3",
+				  "excess_sig": "66074d25a751c4743342c90ad8ead9454daa00d9b9aed29bca321036d16c4b4da56327d306b10f190853cbb9978e3246d0b232d52082d85f6d790359344d5728",
 				  "features": "Plain",
-				  "fee": "7000000",
+				  "fee": "70000",
 				  "lock_height": "0"
 				}
 			  ],
@@ -1992,13 +2388,13 @@ pub trait OwnerRpcV3 {
 				  "proof": "828bb24121aa0332c872062a42a8333c3ef81f8ae37d24053d953217368b3cada90410a50509a0b9fcbb5aded41397fc00ca1ff5acdac20d48afb0a3281d21e7026d32fdc6c5157461a35f98a809ffa09187c1e170ea24652ad213b7e4c9878654ac3dd9a8915eaf742db53182fcb42d2d341fbdfe8bd31bd001f4ff2c1ca9f9b1531da29137214f211edb7a5eb8f494cb8945f8527dd25bf7e698515043db4249540720008a708db5342230d05b069c094688ccb7c07d4a4a2293ea76cf999c555dc0ddc757891c360db1901bbb4dc20cae997f875f8de482d8160e05d60f9b0135e0fc313d8f953db78f1ea252449dd81cfa22dd895512ed39d566f0924542b543d25fc9fc7a819d228f3b0ee5e381f088f54893e86437dafc49dd923b3e6dff956ca843f951910379531fac9bb5fd01a182dd32a4c597f92da3c01af37cb9b0ec984500884438e74e54d7e76fa1ae7241d5050b13376310b24761634a6f6eb7cf000082f50ed7c1899d7918023d4f877586f964932a7af72e7a4984ddecfdd1921a2e1b80b00d6bd2e64a3f4cb6915a27a8d17a69d163cf45220a13fcddd15dc2bb91ae4f1b6a67224ab3b23e8d7d785df178ec78a84cf42cea086426f563822c8a4271a0b89bb21f84b643dbf1de21b6395039d673a376492767199fa36ccd9a13628ce61695424091acc16059450d59bc59fa7879e7306f5727217211b0264a6a560f886d520e41406ef45b1668805b88d246c5b2ca5a1762042c85be34fcd420ac3843f32236d079b4bd57d6b8d8013d9d18f8efb55e8e443cd9e1af9b144e7a56c8c6be0138af3b4a6c99bee9109bed2bce2e5145e736b125a2ec19aaf3fff713f6897fdd4158ce2ab04706b062ca2847bf70259c0fc4b0d390dc7fdaf0362047f775a912bd22da9d40f04d9790bcd5ece4b36b74c6c340b48c2926b916e8a9"
 				},
 				{
-				  "commit": "096e1669267c22ecb38c466d73b8578261d8e91c14dd66702dd5bf34f4232e10db",
+				  "commit": "0989d52e17cd07b2252e4317a5e2f92f74ead54e9baaad4b12d766c141f626dad3",
 				  "features": "Plain",
-				  "proof": "7d567b0895a1103d19446929da8b98f2086819507ddce4b9dbb5ce6327107744e74aba59ef1834937da1b86eb7c1c1b0bc11d1c5d5ec79d25bc1e52aed1656f60d46f6878ba5ca8639efdbb9203e378e91171c11527c4a34713f06dc22f58ca4a08e68d83ff897e61cfc145fe376fa428b55e25cf20d15f10b9054778229798b30fb4e45d817a5053b682dcf591481a3c8174cfbba81e31aa525d5b884ca7a016713178f26c0fe8ae1f88b5382f8e70c4d91fb3828c0f307d828aa028281d3551525e68d20827ab0e6785c6b5747e895dcd38429b44e62b7f6c1c921d87ae954a9dd6e967ac52e6cd13a1d4bb2f1434da25a0723ef9c869cc573019577552dd0e0f808f8cc57723b041320025f6433779fe907998a4ec7606bf884b2199253b502065bed8e0625c2df858d6508c1aa44deddc68d06d00d81e97720e23e15a3464ed4733fc547e9fb772e563a1dbcd27ac55e40f674f9006e7dd4465444f3eb7527cb01905dee69a51cf2fc1810c861dd0834e7649d594c3e1740d85343a6b63c8a9e0a0f63059031899b38dfd9a192034d54029bd35e683ccab46282519b26cae20d398b754357abe1cf0370890f2897b5d8ada4fb3da777a8f8f1daa4197a380e6734504117dd2a92ea1917f174c44c59e0b50c6b7a5f9eb14e6d96cb6b3e5dbcb3d0eaf0e4aac1b6616d674bb708b7559e37de608e8a828bee7f25f627e2f06d9a87e8d651ade39e1e65db7204b94abc0b7ca6fdd75aadeeac6a876b6297e38039734ebdfa9a555152b4293cb00e423a66d64f827afa4748dd6fdc1dc33332bffb820dacbf5a6d347042db985bbd9cf476dceb45d6978035ba03d25612243fc164c0a902017ce7ffd632d041fa3c56554739e78c6d725ecbfdaa0739d3649239fb53294b7a46ee6ed403bf3815f6c78f06a8ca4e3c9b066234f7574fb6ea8f17d199"
+				  "proof": "6f9368ccc85c67cbe63c343816667d60dd756619f6c7a531c6086183c74be557974e535d82f3a59bacc2bba17393266bee8e2853d2b6522b1320900e55ec4eaa06d9c3da0242fbf3269af9b7988e3004dc6dfefcede0405d7c8fd43e1b7312d2c36a71bcfe3ce478b1f364d7cbb077cb990115e0d24b3873c3d7c3eb7111ce2a37b595edd2b44990dc96c4a56feb1bb9f598335d95e35d3025ca8282e340f3795a7a07b90329b5f5563fa48fe666827c140f5f8031e8d251e5ab0dff1c28437ed4013a39c7c61e34fbb34830e48ff2362443c2350bbe2fdc75f17f67a0285dd886041832957c0e62926bed15aeb2736387b3f89a15a624133eff824f5ad6c6a6680daabfb796760cada8bf9f91d1dbacfc2404c96cddd01860eb2572d64955d476ed976ae56c34fb2ada8f0e39086c772e951c0008d8c2e354681e69184106bc2d48680767b8b0ffb8ff3fe9e1b12f359a313678cc87413cc04b389eecd8ce52ed0702c48b39cde55a883298eed487ea7d747d7f638ea65fd31f4b38dd611d4e60d5e790425f8bc09f3b26b845a37c4525d166a7af7aa0f32590dc843362a783f937033f0be33337367328ce7b9ad7a06ac1c752019d761c8e34e3668cfa75dfdb0a4508eb594ac022f15a40a8722d6c7a6ccd13b6d1f37fe8a173b27cc4918c88b58a8604004624ce32100ae5784fd67d68dce8e42bf9826d1d1f7335b5e972536973c358ba12c80efc5798a6276d813a47e9f3d1e4a84fbf4acc1f26d916babd632077cd1df97e23fbf03b82621f8a0fc461e7b2df4299f987bb87fcfab202c80b79d3c0f572d3cd2bc9afde75e609522fe10bb7a33d2d9b6402a425becfc336a99b74c7c0f3a34f894a76f6ac246e72e74ff9acd06c6ab703d4f183b49143e7748652493396db021a3b3d7926196ec3fa55006697f0a025471eeb4e97fc5f854fb4"
 				}
 			  ]
 			},
-			"offset": "e88c17b8cdcb6606c3d263a8fb4be8fd6bd9d435852c6ff78602385bb31a8849"
+			"offset": "363c8f5afec3cf7ded8b38ef912de23ea601da01cc6ac25c3d0625f1af9ecf4b"
 		  },
 		  "version_info": {
 			"block_header_version": 2,
@@ -2020,7 +2416,7 @@ pub trait OwnerRpcV3 {
 		"id": 1,
 		"params": {
 			"token": "d202964900000000d302964900000000d402964900000000d502964900000000",
-			"slate": "BEGINSLATEPACK. 78D5yXBmC2t4fQ5 ZNwtM3YncAH1bZZ 19fotVi4TM2mY7E AbDHZVyiX6zhNFW UZmyL5AbufF5kyP Q6ekjrhm5J5R7wv r4cdUTpbttyytAf p6x6M8SSoTT5qSP YwbhBta78KtSz6J 9rx8xisfw7T2Rh1 W2nRpB6TCnS8h15 ArsUfK6ppY8ZCsW Ny2gxC7jQJj7yWi 72j514HZwSs7qbX 8BvCWH7f2k29K7E 8mM4gv2fYkbbaUT hv9z4oU3ixnocFd YrYr25PNyp6n5ar JPCbXNGZV82zJZh WTXZ4XNY17jJc5S Y6pS8MNGB1EjG2H 1gqBANTaTwrkLXE 5N42xskNEhtAFwp RqcZaEzcEgtCadU wrz5ba8F3Aa3g9n Fm9XbHGD3qJsbCu X7dg5eunEvubDpP nbqXeZsGu4eMBhJ aEw9LN4FiTxZZKv D7rQJM67UcH44ou Hx4B5pRVd7bbopf BGmG23uwhh9ASUU 5vx2NkGGH8coRUW vJnKsxB2DNKdv3V ZhJPRq98QtFqTw8 ZpHj3XCYsxzrZ6D MeZXNmFC1BFR7ew zCRobkFFVvXiZ56 NoKqFxVydSzyPVw 2Sy9y1yFxXnWaZz 9ji1oUQQVSSozjS M42WhZaf8rHEGSs jkL4fBrZ12oBaNN K2KUbiHdngtS4bd r12QgT2nPamqizj au8yMNqHLhYFC2A R89a38gbJtwaFrX x4KVqRyXXYTijFu dXfrgB4A39ePyQr ZrPoBmcp4AHDUdf yGmfX83rLVtednY dVULZ63TNTzC393 CDffkNxSt3JKjoV GVTv4BMxSu4YDcv YEvBkoVkdABYkyH M8SKCeLgHMfYRM7 GHcKPauzo636oR5 JjZndjphUfPUpAR Ejj4UAdYqDWvkPV YnbfUHrYjsdszmB 2TAWSyNk6npe1h7 HKwnddyWJzxm1DE WgEVTLCTb2qsMm1 8viMY1UsdYYfMiy 1ytoqZqAPWwWxR4 qHEFYhU63Aq2pjm 4KiLVtkr1LNygFb eFCb6ZeVqu9xKGT 71NnR5j7B5sGuKm YSfX8LopuHV7Ewk aBdrtxpkSzQfr7d 8x6GZPh2pxPg9xW UywhYxDoRbts1Q9 D4m63djAfA9jPYu MEQWiDhnDf1v4CD s7CcYyiyi3MX1Gk JbHyBLaKfkNyA6p e6LWmFm5dJusfco Ej2CyYyC632fE8Z PfxWgiCNEphe1kX W7F529X8NRVKEj8 qUccuviVC7GR94q EecQ8hVK1TbrTAQ MM1QYFxSTrA1qEg PTvKdwxAs1Qb6Ej 8Jkb7nrXALDzSct edf6i5QygNRnZup VYKdBeznoSYpG7D rjTPQJBNLtJ4t46 7sD2FZL5edzb4Ah LZ3zPmpXeLDemU2 NJ6qRXJbPpZQbWW hZ3rFMd4UMfm2Zc BVrfgjeqskCVAtu 6hvxm9eY91xuYzu JWMQUYSZWENQqcU mfd6RgrPFH7wtpm cB4Sv1o9C6LXidR v2srdppm3gTQyMV 9V5NXFykMbqpcJX iWrDVwWi2DELt1P N4NvdkdTxq6LNup okimDBoCYKbH4Va zYgzdJeZ872Jp3M Mg4qUGLFd8SHZED PJsx7B7jmZ62fPq UAi39HU8nRH5GYS y2iZB2rH8j8GD4Q hZ5wUSSi7jq46WZ 4KVY6iuCpLrgYwU Hn6DCbNVmNrNK9t bSBXEJQYqbXkHwQ bTccv3LJ3b5dtEa NzwvwUv833FdpxK hvh5e6zd2Gph7Ms ELhd19sPYfvFmWH RvqWrYgbdUjs7Rf WEeM998zqL7RjM2 trmizdfVMjxCrKk pp94TnVyyPfDBgE LtYwquWnzsjUDqh 8Wm9cV1dcAzuZyr pDsqQ5i89vieieN ZAtqhJb1agE6XC3 zwzVAdMuGvLLZVf MB2XrtWWcRxks9H AvqgVUxtRrS8e8f tNTw5aJxP8fJksZ UXXq68BGcV9wt3w T8NoAetqxKeL22c QyFg1VHoeNHczML NtY49ip3LKQ1vL6 yKrjAQ12TY7vZVj f3DnAHFDb5DeA6t RYwnhCamBubygiK KvYYTV5Y8RDW551 Xqp2kmWKr6tBrJ2 QBVgP4G5JcWrCRp jgR4Dq3crmnR9o4 5vgT5UFrLYydsYX 5NWKCdkkJ66KVPE cEgpqYo5eBoyade fSgXhv4CvRVYtk2 HQRcjbUVrFS2KJ1 RdJuxr8dY6QgihK ZNwCqDQHRx3NCGv aW2V2QzAqbSMQsK cnuZUYwWFZ9nZWs kD8uxYre9jwe9Wp DNpP8iB3AWuP1Kx AUu2Hu4c3PnXSi5 uDPUGmDjcWtUxUv pUj3yNE1XzBJxPH nqstVEP5PqLjUAr 8afecWyaCeNaXq3 KtmWe8fzyEYQ7TJ QSe5QKYAKjUfiCE 4zJofoamEthP9LE wwwXDGpSq8sUb8Y owWi6BVY6MCTCX6 yixBxPgWrtqSYwk BUi5wNA7ybCtMY5 a17ovnwkSbrCoZD dyHCSYTrs7zq5jP FNRK. ENDSLATEPACK."
+			"slate": "BEGINSLATEPACK. ELfyzktRtes9GFB Ww2ZeKJcfwbJJtT G39gGoXEAWkd8PD 1Yk72PSi2foXgYu 2YXfY3r3ALDnwfY XgFf78LkHNUtoDr rHTHsKAVH4KoiNh WFPYoEALfCrW1e6 KWHKNZqLpQnwJie ZvrXJAErEJqguok Ft42GmV7cB3xQgq 9oKZZ3U3RKJSuP8 npksdwPccMovJwH mznvqApwJK6BSNM qQuhvvvb27R5VDm udN4Wr2Lx7RviUH xwkgsGtTkBWiXKu Mra1zCGgZyeW5XQ Hv8ZkgwB6E8BL9R pJGfrwuixvJ5j2B yUfvF5uwQQfKics fyVnGu5bjojk6Vf ABdMJTFP3onXzRD hkXtVBruC7QnWLS JXXVC4VgCVUqbNd 3avz4x6M5HnsC1f dSBdrjAtqksUCJS RPQM7h7rbaTQYmD 6vSSFEKVbFjdpPY XwDCnyGcaMtbJrM kGTXnogwqw7WyMx jofjZjDLU1Y7gFe wWaap49nxxpum5m a2HGHkAmjYZJhWN M3r4jY7Ym1EPALU StkiT6EaHJRwb1w LQGvJ8E2q98seyf 6mqSt4DbLDfZwnW BXkgEBP9k2mp8E8 BN5pZzgWpkJWcnc MtnSGLSDmcC6Sca UNYoYLsbUksz7di m8xjTDtnvfS5ypC tTCWwkLjD7P9SJf Qz9TkdiWdYeBpeu iMHsb5UBTrz7gkC tUa86WDCdGCj9tq t6bySmZoEkanftk x3Dd58Zpcn6xsRH C5Xm5f8XC5dU7RD b2tYrPbzQFT7Q63 3XHPrFoEzQXRHoH UguC5XB2hPneL76 YXjn1YCXQQyTano BMBHWuf1gHbC8Dx 8uxVjTTVdXxUbVN CYW66uFsjN9voFd K8CtQNGnrRsESbp zAy2Crnq8mud8oU eX9nFkswFdGv9V7 pqWe1C5qkXEh7YU HEXp6QxTh8ZSjYx 77Txk8CiokYgXrW DMpmoVi1ZNCD8p4 isk9PZx4jRjjUVk oDbg9AUosHqoCgZ v48mFWRg9dGTJo5 xTeDWAobiDZZK3v 3R9F78YipTCPDzy 6Mav5WwfXw3GSRx gpefZgtLehXs1pK r1kZEJpzFgkveho ELwNS7rky5aV72T yZN8dX4LoD7pqNv 9NHfkHqrfG4iQF8 dCVofJ9eHj5HPKm CjURa53denpPtzY t9Jze7M3q67XpVf it1bEnjxoFBdWR7 wJB7rMANZriwWPd hCPMiWeEC8CfFHA tBzgLWuX7dYSFx9 CiJm2tb1mjmSCpT TtT4gCfNogbstWx fgUGZp3FQWByFr9 KfL9R1dUr1TN3g9 Aafoj5ryxX7kSZF jNYLe5nnyZmdfxg rCzPMfDZvCWVhu9 8UMmTJ5RbywkHYt 8Lsg6KAfuYrrTLR KFjLv4FHayuTyJD apQYPEYuFQSz8PU HeDtGg34om8Kmcj FD4bu5yPYNgff6P YYe1MQVPKs874oo zQymBZ3DZMQHUZ5 xfBPyE115bV8B87 dkZ2EdsEnF9dCWN xTQwqRFT6SYx4XD hvjeTTmv1bBtfcT HkFzadLA2CNC7Jd aiMu6d4Ly8cEorw mAqa9sXaxp1gZWL E236JZDkxsTfGM6 E6zYMnZrj3cNqr2 VpruWaxBAa4Yze9 L2hrPpNyH36Gqhc EWz6emMigckLXFa 7qJJQF7iy4zqYpf WuFGs1ebshGZnsE 1LQFFzKoq9T3KAy izmvrMKEiu1jReu xpUEKjtppnmfaUq s7iL9rArewpEbkM 5vivNqSb4G4NSqG fNAQJ1Sbi3tYpSC TMpopHAZKvJFA5T sQrBLxBtYKpNkoo 6Z9YYKMQmTnLxdL huxaB4vkRZfd3qB y9symQkKMAxJaHC WJ1wLtKRnPCLBWP rudDftbAJoLngEQ Rm5yqApeTW6Fkd9 9shVjBYco37Fybr GkUnZ6KLrYWFLhj dqHZ2HwLkgSnF75 uHSM3jdzGzcKugo ioEKbeaDMni7ehL Lc6eVT8WXwtZthS DCns74Vi1ELBzEL GTn7542ZiZj6cvZ YRz9ycaDjMZ89y7 4qSYw1QbfgR7JBx Mjr5C1ttwCEWymR KNe4t9CFPkn78TS A9gViN3BHaNCvW2 bP62L5SSQiEDUkS m13rkqyt47cpRCZ LWG1YXjN7AcuASD HpndWSxwxUV5GJA drTF4o1bTPUxRbS SG1v1iQ3P8fYDgV GdDvfBC9zaRA3mR pVHeGqPrYNW8TY6 mTjyER6UJqheyvb eQQQtysJespsXSk 5b4L1EfjbXfusw5 SNdWkyAcYDKcN4m RnGYAW35zz8i2wS aRTRn7dtsnvkuJX toPgCKcj6hNytDE bHgFGB2jTRxvbUB f5fqHgar6ff3kuo QoaoV8H6o1NADGS BiDtqf5823mEsNt xYox8QkUJ1DVFTH MFe8ERsN1EsvWxi fUodcW9otyJbUV1 tHgi6YRpiXuqZgs LqxvxXXqsNAEswx kiu9AjfdXYEtJWS oU3AaVB5PkTc9W5 8rJo. ENDSLATEPACK."
 		}
 	}
 	# "#
@@ -2030,7 +2426,7 @@ pub trait OwnerRpcV3 {
 	  "id": 1,
 	  "jsonrpc": "2.0",
 	  "result": {
-		"Ok": "BEGINSLATEPACK. 7VTS9vHFwa1MRY5 grkEmpRKKvzQFJZ 4xrb1s4tjJctVB7 7FsGCy6XTNsAUrF WcPaqru7ieyBnVD tVMkge4Fb9wWk2E R7CJyV7Um4rnBSs zBdaaZpzuvSCVTE oakhHcyrA6xfue4 Z7EBtGAb2KZmQjz e7twk6XAfPF2cdJ f15sDPkCDzsvPCW iTB5ZkwDKKeNoCJ 7QxCPLNjruJHVQk UyeazyAYnWgiCmd 7giVtd5sYXuaiqA 6XE4J7Keyjd9zcw 7YsyckrggbXecoP nUQ8L6twszZwfpz 9patemw25ncrZo5 tBK7AokGk86X9HC jz21E1Zx4hq1SvD cEFdACjZ5AdFh45 hRMQrJyjWkjaGM4 8ejrFE8anxMXjzk bHgsfF7FwQwLCWk P6yCf2cE6EnChGu x7SYZyQRuPpAmzy FdYYbvoTEfRp2vK 5Tsp5C2MexhyHex nZifzD37vgg2f76 ux27gvvM8EUD3dM 7p1uoB498gLVzYA ai8Mx24XFNxNEnD jyM3iohgu8MRzvG BCFzGMDEFrVoKuN iu3Xu8NPFejf7dB FjHT69cbCzNKfoH yqEkLX6zfCacwBh M956CvEznE7xSf1 oA7kcfkLbrvkVqZ wXYQH8Wy784oqnF zCEtNVNbSt4pq1K MZcLcZxs3dCtkif XmqBfH99DisQQD7 zbSoK55JxerDLNe j5buWEYW5Q9nBgP acVJgijCgDaxcAz DUB47bDnpPrEFp2 mw8ruaB5nEKVstQ xt3sY4d6fMyHnfd JDft71w3uGxa87y UD3ZTCGBBpyCtJV 4YfWscGcU8aniBH WPcUHLZ28MAYoXv 7MWsymcPmdmr1ry JcRTWGJaoRni5H6 15BUr51vYE9iVDU sBW7Soh7RojXscV kgyjQwXsGsXHYRG KEH7DtdVn7NtUjL AAU8AZc5rNgnHCW gA9sqejSaTXyQ6Y H73SnA7xo4QrZTb nukg3Qj1pzVaB4t HdFxu7AGyxEZzvX 8pZDVPELVBTJpij 5A5sFbCU6u822ci LLpxgTxp9pkWYXF cNLpzCgHVyurTMu 4w2ZLSiCERVsF6C zy6AosJG5kuFnQ9 3QoxhHyALtASw68 mUdtca4k6jgHaVY E99g7iMLQSkjjRF xgq8bvn2T97bX1v sin5QyB2uNjqFn1 VXcqXcqAE5MVwor gnE3a3Q5VfcV399 h2639vRWQyMzdZo qJbwrRQV4tEBh4d KkNNSuDJRUsdZih 1p73hiNS68fNKBq YAQJQMoQrvzakFB umrusgGaai4MXMu DHYBVMS6k7ajgnC BzqxXPHqbeU9Kxe vNZqEu5bAP1W2Wi vPDaxs4cLP9zQe2 1EwMNuN1JWyAQfk 4wAv8w9LomFLnqR 2nVs5aYuHWgEL4n XpkzwZVhShBQTEc VAb9iFnfzGYfjfc d34RB9RAf3wybJ7 RGhL1JcDmd4o8pU zG4oyBdjNAr3Usc uPa3tBiNREpyDVg kxhf5CQHdGB9ok8 oPoSihfUsM9pao1 KuaGJojzfQtgKGM krShRj3caz2sNEC THb8Z2Rcjir8FMB 3H4DXL7xXvSDhhj 7kpgAYfc4kZXJ6y 7fRKHUGJuuYz5Fs dHT7VMg1Lhi88H3 9cXBFYDh7CEPgBz 5MVFBPz5i6UfecT FHWqcQ2TZo5HQiM ZYQ357Jxges8tJN 3XGynnHHXVfmTKy 3H26peXy2AQQXMo szkt6hNHzAgN1ey xKDd9Te3ktBnqhY 5VQd1SZg6Px96oS oiKbzkKZm3Pr8TT yGJSNReYtSR3xFr RN6r6LN8TbU8xjw d8Vo8ZYumnPmbZv cs4c1176WaNbfUC 9eZNA82m8fz1uhf UoVGMb4Z4QfZqsu 2uTHC5tTvjYNPFD d2oxKV2VtdpFaiz bKWQVd2X9XTpbfw Bbw4HJJ8S57SwGb 2BJN7EqtMM891yt oP6UHmjnd9hrxRA wYg9fHYTfSaEkDF q6W2g92XkWK2LcF 91ueo9E6S8WBgWu RAUU3TFP6tiU8UW xB6PMWVhMekTe3x gwCDrgFLxeiitrV cKHWVWWVHF8DV6f PddjpCMuLXzDq7m bKeYth8yzHRhvnc d9xoq6KBkUE14Xq EHfsq71ZzFEJ8WY ET9aScd41sxR29F 8x8wDayKvDnMKK3 prBcyXm32vxb2WL Y2KhdwHEzePcxRr RHghMxsXmQn5e7A GsPWY8j9CZkLFCC jA5arDxSETJz7hy nwg8atvsQZnJKFB qxEaHbAZwZ6ebWh JTurazK5ih8vFxw 8mMjxZD1SrYVaeD APy2vTDV3vb6Fh6 mEwCXKgqNEUQcHv 3Fhj6cotsUxsjNC JT7Age7hS3Ljeb9 zgKq1VLo6SUgUUH 7gpZ6WyzaD2Aqkz kZ36sFKonjan3vq a9hJVFhVRA1eCPj 3rqhXkQsF15vLav jpGYTyZQs97HYjM notUvmsBRjibVyf mrAbURXiQoPSqdn fsibAwvWhhb5UB9 9Qd69nPWNXNsvyi 9VFRAK1uApZjCN5 mqavxaQ5fVY2gpx SzT2paAJsJNYTgn SiswZXA2sbQ2pd4 Wrq9HtmKkyhjDom 5B6dbhywxd45ai7 5abLFHw6jKeekfz wrrh6SrnmQu5i1o hXxWQYomP1uNUVn hwH5JDVs3UiBXjt uzTpnGw2KdZXNxU Q68fk7qbZ3RELao JRmXqA6gYYSyHbz gqMv2cVPsBJ7rTd MFe3LhYQ25yCUKx wEsEpKFTEv7rhUA LTxnCSbv7y38nPX BeDeN2Dpdk. ENDSLATEPACK."
+		"Ok": "BEGINSLATEPACK. 5UhKHeyjHydk8xA tzhrQRM9ARWQbbj hWybToXxqE1ZbfX vXGGRuripFL6yM6 sfuPDhAcvPPc2se qi7C5LS2aBf6s9s 2CrSvRX1sDmSYNe PMpXjAwQrtSsx4D 9QN2FxcWhsUa1nd 6CkaxgDTu811GYZ pCirtuSqeDGRFyf 9ajaR5wbVj8HMgR NJwDYaXZL8pnoKz untwz3kRtoQzZH7 DZv8ntMg75TJGMT A3RAMLFvL2Qd2Du 9MW2dCH2C5ysi6J qeQArK9fM8RMJ9t 3K3tuQjgqFUawDW Z7EtkTGC8YMnABC ZZ3DFLN8Ait7Rw7 thq6natUM5yWaaz 6SDhGsu6ZPxzpCP c8jcxrQBup7xn9o c22uQ5UjX468bp4 xRwpKsM32wcwFgQ PX9T5UQ6BSkFMhy XNNiXE5dPgBQTbj 1LwcASTdmDW3hFd zq4aFNdNHaHPU1x Vzx3Deb4UCGSVCu bWvi3HjwtNdMpy7 w8iWLwkYRW6SUV7 T42T8yU42WQqP9n xNvHg9zFbt5yh2h Yso17HZMdEpMcAG x6QqwuqWehtCw1D 5TjYDo9xcshQ8wJ 4x22FEkkP76mJCs XDLVkYAy55jAhwF 8mZy1ddBQsVBPKe JqTKUrNrWNHxcqm jXj73npDYqsfoSY PAmzUjcscyqpq5S 67iix6WEpvBR4Jt sFikz69pP8UEQyo YfxNfn9fPMeJa2L 7dn8xNNFZYd5Bgo ADBdaacVE7JcqG1 ufKmfKgor1tSdSF He1iFyxRjKYz2SY A4XwBpf1LGwSQXa SdoQxL6Y2TZQs29 55dVFk6PrZUxD7t YwaFBCjWotUTbpd 2sVvEsSzHgPGdfi Lftgtdzwop3mGzi xdTQ5TnzcwuhY5y 5xU8tKVnLPCCN4N YpvqQXM8RiNeEAH KefTM1CguL7ACtg WoZ6pw67AmbEeBS RmRrqp6hx9dQRnx dLST7G6sb6AGFrg 8dCgL1moaJjqbCK eMDx8ZT3BV1SY6Q mydm3DwEUXnqwW4 kt211LQnwKqQ9Zj a7HXzaUxkk2cm4T pPbC2BqKXfPW4H8 oom7XwM2XYosCn4 n3GpUjb9YP6eZgE cAju7iJDTpweCJF 3YcW3qcbrwhrzdR nsVF9HW4yWYFF8b G89rCpXEgXWt7vM NszNM6sassovZ5K 7xcsJyiYC6mqu2H xxhEXYbRvv77veo dG4joyCSN9tGtQm 5CWyBbhY8uXi3QN 5x1rSVXPaT4ivXS 2521gjdX8ax7kz7 VyJrcseDD1UC6eY fS1aG8fGh9SeEoG 5cF6MZDmZcvMEDu LvwpztoVN79CXrb G1EL1FqnJ2Rr9yr Rz3F2fwQaZvXwND SoUGC6kz2skSjk3 Cx89eQDjmUF43MF Uw4MKQ6dkpo2mdi mXcC1LyeN8gMbgh 2pDBA3hhzPUT6yU 4oATmSgXiMBQuvA PtnMJMvHyDyeouE 1oSd2dPVQEVxFSR bQey1vTR7kDvJum oPQAE8C69BfY8Tc hdY55twjmmyC5o7 rtVYSrLuh5wyLVn UdW6agZd2iYoWgY eWW1aeHsfRcEr1B yT1RtsUtrrizcyf 2MWRnt6k45JwoAy jkNjqT33HzSQzRn TqJSj68HW9tLdPD MqvDwWKMu4CZREF opE76RYHa7JEfED agwwCUTQ5NwyQ19 MivCVZoHzYikcHx aBcnpXGTfbZkgph T1ww8AybJhcigNw C5RMnrPo6B2f8wL MdPLdFY2NsGFgc8 hdZNyBu9F2Prjjp DYgAB2XwgWRM1Gv LvZLq8t86zx7TWN 74rFye3rsVu4rh8 H4F9YhjundwEpYq ivS2MXfX2kAx2tc cNbVtHxh4vc47iw L1mbmyzugStfxbQ Vs5NY3zWWY8nXQR GshQts2S3s4dnBa qiKMTf8xo34j6AZ 3KcscyEoQRqWzvM RANTgVLWf18Q5KK BKJk17975xbHcRJ DNX6BXGTTdKNDH3 hK4kwjH1QVgULHS 99NxY8veoJnjTRH 4wiY6TUeam1DCt2 yYt9ond4cUGhbGm dqxCxKS84q53TuH CeoWAZuJrT76av7 4RMDp4NaL1EwHoV Cs8jYbiekd1TUCH hVro8r8ViD5GkE4 zvdNBC6wXbjgHaN MswvySGYtG24CDa QZeK3gGUSRvDnyt 8QWAisvtsLRqxtA wNJ892TnMcE73Yy S8FW18BZFKw6bym 46GGpc5sTWeJZWv okHqTbZSAUEr4rz cqDu73AkPyNJxTb apCH7WUfjkAJ9Ch V4QNLTe4FXsACQr V5yCF5Wvh2AaghB VpgPDNn9J4PSwRJ MX1i4hHdLNE3ygL iJ1ga2KtebUMZnx upZMop5spekkQ1A M9Mozmf6wamS88o KAcjYBjdvJerFDm JZsCjbsZtjmuNPL v8XC853wXQhXUrX brLg5feNJrEZKwQ 7wiSv1zJgXUrKxX 6aPyAEHJMLd2KVW qBXvbNRFiXBsJtA WDZAhpZM7bZJwYd 32zxkYAoftaDPTt VKNYxVDLoNq4cLp fbbfS3i3VakDGiy rkrsxBWrJDrjKkU 9T7mguSG6fsBEAQ sLTRoMAzBXEy9cX vE5aEtMF23G84g3 Ps773teAbhnLJJM K7zkemNQHN4MqSe mGxpv3QKN2rbYv7 uUZxhJmAYw7cTu9 QrXyGXudWSmSig9 Zvn4L2fUQ2K8azY 27txnXGWLYtBXxi UC7nRQM2TQdSYBQ joXyxWazoHCqLDX fm1sfwGqnBSq5GE tywxgWbZYMbDcQP smWArhiNxh. ENDSLATEPACK."
 	  }
 	}
 	# "#
@@ -2102,10 +2498,69 @@ pub trait OwnerRpcV3 {
 	}
 	# "#
 	# , true, 5, true, true, true, false, true);
+	#
+	# mwc_wallet_api::doctest_helper_json_rpc_owner_assert_response!(
+	# r#"
+	{
+		"jsonrpc": "2.0",
+		"id": 1,
+		"method": "post_tx",
+		"params": {
+			"token": "d202964900000000d302964900000000d402964900000000d502964900000000",
+			"tx": {
+				"offset": "d202964900000000d302964900000000d402964900000000d502964900000000",
+				"body": {
+					"inputs": [
+						{
+						  "commit": "098778ce2243fa34e5876c8cb7f6dbbbd6a5649c1561973a807a6811941c12363c",
+						  "features": "Coinbase"
+						},
+						{
+						  "commit": "0910c1752100733bae49e877286835aab76d5856ef8139b6c6e3f51798aa461b03",
+						  "features": "Coinbase"
+						}
+					],
+					"outputs": [
+						{
+						  "commit": "082967b3fe580cd110355010ef45450314fb067720db01b0e6873bb083d76708c9",
+						  "features": "Plain",
+						  "proof": "828bb24121aa0332c872062a42a8333c3ef81f8ae37d24053d953217368b3cada90410a50509a0b9fcbb5aded41397fc00ca1ff5acdac20d48afb0a3281d21e7026d32fdc6c5157461a35f98a809ffa09187c1e170ea24652ad213b7e4c9878654ac3dd9a8915eaf742db53182fcb42d2d341fbdfe8bd31bd001f4ff2c1ca9f9b1531da29137214f211edb7a5eb8f494cb8945f8527dd25bf7e698515043db4249540720008a708db5342230d05b069c094688ccb7c07d4a4a2293ea76cf999c555dc0ddc757891c360db1901bbb4dc20cae997f875f8de482d8160e05d60f9b0135e0fc313d8f953db78f1ea252449dd81cfa22dd895512ed39d566f0924542b543d25fc9fc7a819d228f3b0ee5e381f088f54893e86437dafc49dd923b3e6dff956ca843f951910379531fac9bb5fd01a182dd32a4c597f92da3c01af37cb9b0ec984500884438e74e54d7e76fa1ae7241d5050b13376310b24761634a6f6eb7cf000082f50ed7c1899d7918023d4f877586f964932a7af72e7a4984ddecfdd1921a2e1b80b00d6bd2e64a3f4cb6915a27a8d17a69d163cf45220a13fcddd15dc2bb91ae4f1b6a67224ab3b23e8d7d785df178ec78a84cf42cea086426f563822c8a4271a0b89bb21f84b643dbf1de21b6395039d673a376492767199fa36ccd9a13628ce61695424091acc16059450d59bc59fa7879e7306f5727217211b0264a6a560f886d520e41406ef45b1668805b88d246c5b2ca5a1762042c85be34fcd420ac3843f32236d079b4bd57d6b8d8013d9d18f8efb55e8e443cd9e1af9b144e7a56c8c6be0138af3b4a6c99bee9109bed2bce2e5145e736b125a2ec19aaf3fff713f6897fdd4158ce2ab04706b062ca2847bf70259c0fc4b0d390dc7fdaf0362047f775a912bd22da9d40f04d9790bcd5ece4b36b74c6c340b48c2926b916e8a9"
+						},
+						{
+						  "commit": "096e1669267c22ecb38c466d73b8578261d8e91c14dd66702dd5bf34f4232e10db",
+						  "features": "Plain",
+						  "proof": "7d567b0895a1103d19446929da8b98f2086819507ddce4b9dbb5ce6327107744e74aba59ef1834937da1b86eb7c1c1b0bc11d1c5d5ec79d25bc1e52aed1656f60d46f6878ba5ca8639efdbb9203e378e91171c11527c4a34713f06dc22f58ca4a08e68d83ff897e61cfc145fe376fa428b55e25cf20d15f10b9054778229798b30fb4e45d817a5053b682dcf591481a3c8174cfbba81e31aa525d5b884ca7a016713178f26c0fe8ae1f88b5382f8e70c4d91fb3828c0f307d828aa028281d3551525e68d20827ab0e6785c6b5747e895dcd38429b44e62b7f6c1c921d87ae954a9dd6e967ac52e6cd13a1d4bb2f1434da25a0723ef9c869cc573019577552dd0e0f808f8cc57723b041320025f6433779fe907998a4ec7606bf884b2199253b502065bed8e0625c2df858d6508c1aa44deddc68d06d00d81e97720e23e15a3464ed4733fc547e9fb772e563a1dbcd27ac55e40f674f9006e7dd4465444f3eb7527cb01905dee69a51cf2fc1810c861dd0834e7649d594c3e1740d85343a6b63c8a9e0a0f63059031899b38dfd9a192034d54029bd35e683ccab46282519b26cae20d398b754357abe1cf0370890f2897b5d8ada4fb3da777a8f8f1daa4197a380e6734504117dd2a92ea1917f174c44c59e0b50c6b7a5f9eb14e6d96cb6b3e5dbcb3d0eaf0e4aac1b6616d674bb708b7559e37de608e8a828bee7f25f627e2f06d9a87e8d651ade39e1e65db7204b94abc0b7ca6fdd75aadeeac6a876b6297e38039734ebdfa9a555152b4293cb00e423a66d64f827afa4748dd6fdc1dc33332bffb820dacbf5a6d347042db985bbd9cf476dceb45d6978035ba03d25612243fc164c0a902017ce7ffd632d041fa3c56554739e78c6d725ecbfdaa0739d3649239fb53294b7a46ee6ed403bf3815f6c78f06a8ca4e3c9b066234f7574fb6ea8f17d199"
+						}
+					],
+					"kernels": [
+						{
+						  "excess": "08b3b8b83c622f630141a66c9cad96e19c78f745e4e2ddea85439f05d14a404640",
+						  "excess_sig": "66074d25a751c4743342c90ad8ead9454daa00d9b9aed29bca321036d16c4b4d1f1ac30ec6809c5e1a983a83af0deb0635b892e5e0ea3a3bd7f68be99f721348",
+						  "features": "Plain",
+						  "fee": "7000000",
+						  "lock_height": "0"
+						}
+					]
+				}
+			}
+		}
+	}
+	# "#
+	# ,
+	# r#"
+	{
+		"id": 1,
+		"jsonrpc": "2.0",
+		"result": {
+			"Ok": null
+		}
+	}
+	# "#
+	# , true, 5, true, true, true, false, true);
 	```
 	 */
 
-	fn post_tx(&self, token: Token, tx: TransactionV3, fluff: bool) -> Result<(), Error>;
+	fn post_tx(&self, token: Token, tx: TransactionV3, fluff: Option<bool>) -> Result<(), Error>;
 
 	/**
 	Networked version of [Owner::cancel_tx](struct.Owner.html#method.cancel_tx).
@@ -2119,7 +2574,6 @@ pub trait OwnerRpcV3 {
 		"method": "cancel_tx",
 		"params": {
 			"token": "d202964900000000d302964900000000d402964900000000d502964900000000",
-			"tx_id": null,
 			"tx_slate_id": "0436430c-2b02-624c-2032-570501212b00"
 		},
 		"id": 1
@@ -2144,8 +2598,7 @@ pub trait OwnerRpcV3 {
 		"method": "cancel_tx",
 		"params": {
 			"token": "d202964900000000d302964900000000d402964900000000d502964900000000",
-			"tx_id": 5,
-			"tx_slate_id": null
+			"tx_id": 5
 		},
 		"id": 1
 	}
@@ -2184,8 +2637,7 @@ pub trait OwnerRpcV3 {
 			"token": "d202964900000000d302964900000000d402964900000000d502964900000000",
 			"tx": {
 				"stored_tx": "0436430c-2b02-624c-2032-570501212b00.mwctx",
-				"tx_slate_id": "0436430c-2b02-624c-2032-570501212b00",
-				"tx_type": "TxSent"
+				"tx_slate_id": "0436430c-2b02-624c-2032-570501212b00"
 			}
 		}
 	}
@@ -2213,7 +2665,7 @@ pub trait OwnerRpcV3 {
 				"excess": "000000000000000000000000000000000000000000000000000000000000000000",
 				"excess_sig": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
 				"features": "Plain",
-				"fee": "7000000",
+				"fee": "70000",
 				"lock_height": "0"
 			  }
 			],
@@ -2224,10 +2676,134 @@ pub trait OwnerRpcV3 {
 				"proof": "828bb24121aa0332c872062a42a8333c3ef81f8ae37d24053d953217368b3cada90410a50509a0b9fcbb5aded41397fc00ca1ff5acdac20d48afb0a3281d21e7026d32fdc6c5157461a35f98a809ffa09187c1e170ea24652ad213b7e4c9878654ac3dd9a8915eaf742db53182fcb42d2d341fbdfe8bd31bd001f4ff2c1ca9f9b1531da29137214f211edb7a5eb8f494cb8945f8527dd25bf7e698515043db4249540720008a708db5342230d05b069c094688ccb7c07d4a4a2293ea76cf999c555dc0ddc757891c360db1901bbb4dc20cae997f875f8de482d8160e05d60f9b0135e0fc313d8f953db78f1ea252449dd81cfa22dd895512ed39d566f0924542b543d25fc9fc7a819d228f3b0ee5e381f088f54893e86437dafc49dd923b3e6dff956ca843f951910379531fac9bb5fd01a182dd32a4c597f92da3c01af37cb9b0ec984500884438e74e54d7e76fa1ae7241d5050b13376310b24761634a6f6eb7cf000082f50ed7c1899d7918023d4f877586f964932a7af72e7a4984ddecfdd1921a2e1b80b00d6bd2e64a3f4cb6915a27a8d17a69d163cf45220a13fcddd15dc2bb91ae4f1b6a67224ab3b23e8d7d785df178ec78a84cf42cea086426f563822c8a4271a0b89bb21f84b643dbf1de21b6395039d673a376492767199fa36ccd9a13628ce61695424091acc16059450d59bc59fa7879e7306f5727217211b0264a6a560f886d520e41406ef45b1668805b88d246c5b2ca5a1762042c85be34fcd420ac3843f32236d079b4bd57d6b8d8013d9d18f8efb55e8e443cd9e1af9b144e7a56c8c6be0138af3b4a6c99bee9109bed2bce2e5145e736b125a2ec19aaf3fff713f6897fdd4158ce2ab04706b062ca2847bf70259c0fc4b0d390dc7fdaf0362047f775a912bd22da9d40f04d9790bcd5ece4b36b74c6c340b48c2926b916e8a9"
 			  },
 			  {
-				"commit": "096e1669267c22ecb38c466d73b8578261d8e91c14dd66702dd5bf34f4232e10db",
+				"commit": "0989d52e17cd07b2252e4317a5e2f92f74ead54e9baaad4b12d766c141f626dad3",
 				"features": "Plain",
-				"proof": "bdb629cdbaa68943426d977eb6fa804de99b3962ab4e1055aa49607ee2b2a08b69713b915b803812587de635002354fa96884f8bb0732b4fd7e700b4b132f0080d1890f042091247c09d7becd1ac8f0e0bae3b5efebdfd4c3e4ce1249da42d246f8e68d83ff897e61cfc145fe376fa428b55e25cf20d15f10b9054778229798b301d4436c39a07d65fb2adfb8095d804a062bdcd10b769abb7ce9f4cbb9d9fbcbe08b56264fc295c3facb6dfa4dfac41a6ee056b29b1af9bf3ce6223f125a274b563c0b2599214208d6b4f109158eb11b06875a8fcbb3ed95fd8fb23e23186cd0353498436a940bd0acec8c5b93c45a299771e0b3f5cc7e8af034d3717700cc05e73932287f1bf2c1dc71abe5f0a6c6e84839c3cd18e77b8dc93c40f6b86b42808d5eaf98cc4597cfc8f4b56aae06cf2478bce60119556d0e0900b43e02426c8b9b0b5a6fd739a30deb2f67563512ad95e82ec88e18d303cbbc39dd1455b4dbb9b010174bfd7db92c8f56f3286f97e18601eb922e268822de30332d6fcf614a1c9012c317bcbf808ef836377b21437f9023a646cd4696a0ab7a544ee8e9692df50288e4765fff311543070d6623b4c5508d10f25ddbd130f56bbb5458ab8a6af519ec2c9d24b19c9b55e8024abb8193e4e3bf455986c38cca230ac0a6d05543a870a7fccd6a4fa507516f2fe344f1343e2a5dbdd5962121dd69106d80283f704c9a2211b6cbbe547075ab23d2c7962443a0749635505fcedd9740b7eaee7ae9c653fb0b55167eec7570ad27d7a0e5df21ccea82f986aa6650adc0659d5a1b9fc6131248ebfc08edcbd4a7fd88c8a882d6f8bf4fb59be82aec2740afdae5c424c83238a146cbf9210fafcf7b4eaecfb5cef3087a1710cc47a1ca703aaa811a90bbab9281ada7b27e9d5b67452bb2f9e9351ae63a4ccff826545382e7398dcf7743e0525"
-				}
+				"proof": "6f9368ccc85c67cbe63c343816667d60dd756619f6c7a531c6086183c74be557974e535d82f3a59bacc2bba17393266bee8e2853d2b6522b1320900e55ec4eaa06d9c3da0242fbf3269af9b7988e3004dc6dfefcede0405d7c8fd43e1b7312d2c36a71bcfe3ce478b1f364d7cbb077cb990115e0d24b3873c3d7c3eb7111ce2a37b595edd2b44990dc96c4a56feb1bb9f598335d95e35d3025ca8282e340f3795a7a07b90329b5f5563fa48fe666827c140f5f8031e8d251e5ab0dff1c28437ed4013a39c7c61e34fbb34830e48ff2362443c2350bbe2fdc75f17f67a0285dd886041832957c0e62926bed15aeb2736387b3f89a15a624133eff824f5ad6c6a6680daabfb796760cada8bf9f91d1dbacfc2404c96cddd01860eb2572d64955d476ed976ae56c34fb2ada8f0e39086c772e951c0008d8c2e354681e69184106bc2d48680767b8b0ffb8ff3fe9e1b12f359a313678cc87413cc04b389eecd8ce52ed0702c48b39cde55a883298eed487ea7d747d7f638ea65fd31f4b38dd611d4e60d5e790425f8bc09f3b26b845a37c4525d166a7af7aa0f32590dc843362a783f937033f0be33337367328ce7b9ad7a06ac1c752019d761c8e34e3668cfa75dfdb0a4508eb594ac022f15a40a8722d6c7a6ccd13b6d1f37fe8a173b27cc4918c88b58a8604004624ce32100ae5784fd67d68dce8e42bf9826d1d1f7335b5e972536973c358ba12c80efc5798a6276d813a47e9f3d1e4a84fbf4acc1f26d916babd632077cd1df97e23fbf03b82621f8a0fc461e7b2df4299f987bb87fcfab202c80b79d3c0f572d3cd2bc9afde75e609522fe10bb7a33d2d9b6402a425becfc336a99b74c7c0f3a34f894a76f6ac246e72e74ff9acd06c6ab703d4f183b49143e7748652493396db021a3b3d7926196ec3fa55006697f0a025471eeb4e97fc5f854fb4"
+			  }
+			]
+		  },
+		  "offset": "d202964900000000d302964900000000d402964900000000d502964900000000"
+		}
+	  }
+	}
+	# "#
+	# , true, 5, true, true, false, false, false);
+	```
+	```
+	# mwc_wallet_api::doctest_helper_json_rpc_owner_assert_response!(
+	# r#"
+	{
+		"jsonrpc": "2.0",
+		"method": "get_stored_tx",
+		"id": 1,
+		"params": {
+			"token": "d202964900000000d302964900000000d402964900000000d502964900000000",
+			"tx": {
+				"tx_slate_id": "0436430c-2b02-624c-2032-570501212b00"
+			}
+		}
+	}
+	# "#
+	# ,
+	# r#"
+	{
+	   "id": 1,
+	  "jsonrpc": "2.0",
+	  "result": {
+		"Ok": {
+		  "body": {
+			"inputs": [
+			  {
+				"commit": "098778ce2243fa34e5876c8cb7f6dbbbd6a5649c1561973a807a6811941c12363c",
+				"features": "Coinbase"
+			  },
+			  {
+				"commit": "0910c1752100733bae49e877286835aab76d5856ef8139b6c6e3f51798aa461b03",
+				"features": "Coinbase"
+			  }
+			],
+			"kernels": [
+			  {
+				"excess": "000000000000000000000000000000000000000000000000000000000000000000",
+				"excess_sig": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+				"features": "Plain",
+				"fee": "70000",
+				"lock_height": "0"
+			  }
+			],
+			"outputs": [
+			  {
+				"commit": "082967b3fe580cd110355010ef45450314fb067720db01b0e6873bb083d76708c9",
+				"features": "Plain",
+				"proof": "828bb24121aa0332c872062a42a8333c3ef81f8ae37d24053d953217368b3cada90410a50509a0b9fcbb5aded41397fc00ca1ff5acdac20d48afb0a3281d21e7026d32fdc6c5157461a35f98a809ffa09187c1e170ea24652ad213b7e4c9878654ac3dd9a8915eaf742db53182fcb42d2d341fbdfe8bd31bd001f4ff2c1ca9f9b1531da29137214f211edb7a5eb8f494cb8945f8527dd25bf7e698515043db4249540720008a708db5342230d05b069c094688ccb7c07d4a4a2293ea76cf999c555dc0ddc757891c360db1901bbb4dc20cae997f875f8de482d8160e05d60f9b0135e0fc313d8f953db78f1ea252449dd81cfa22dd895512ed39d566f0924542b543d25fc9fc7a819d228f3b0ee5e381f088f54893e86437dafc49dd923b3e6dff956ca843f951910379531fac9bb5fd01a182dd32a4c597f92da3c01af37cb9b0ec984500884438e74e54d7e76fa1ae7241d5050b13376310b24761634a6f6eb7cf000082f50ed7c1899d7918023d4f877586f964932a7af72e7a4984ddecfdd1921a2e1b80b00d6bd2e64a3f4cb6915a27a8d17a69d163cf45220a13fcddd15dc2bb91ae4f1b6a67224ab3b23e8d7d785df178ec78a84cf42cea086426f563822c8a4271a0b89bb21f84b643dbf1de21b6395039d673a376492767199fa36ccd9a13628ce61695424091acc16059450d59bc59fa7879e7306f5727217211b0264a6a560f886d520e41406ef45b1668805b88d246c5b2ca5a1762042c85be34fcd420ac3843f32236d079b4bd57d6b8d8013d9d18f8efb55e8e443cd9e1af9b144e7a56c8c6be0138af3b4a6c99bee9109bed2bce2e5145e736b125a2ec19aaf3fff713f6897fdd4158ce2ab04706b062ca2847bf70259c0fc4b0d390dc7fdaf0362047f775a912bd22da9d40f04d9790bcd5ece4b36b74c6c340b48c2926b916e8a9"
+			  },
+			  {
+				"commit": "0989d52e17cd07b2252e4317a5e2f92f74ead54e9baaad4b12d766c141f626dad3",
+				"features": "Plain",
+				"proof": "6f9368ccc85c67cbe63c343816667d60dd756619f6c7a531c6086183c74be557974e535d82f3a59bacc2bba17393266bee8e2853d2b6522b1320900e55ec4eaa06d9c3da0242fbf3269af9b7988e3004dc6dfefcede0405d7c8fd43e1b7312d2c36a71bcfe3ce478b1f364d7cbb077cb990115e0d24b3873c3d7c3eb7111ce2a37b595edd2b44990dc96c4a56feb1bb9f598335d95e35d3025ca8282e340f3795a7a07b90329b5f5563fa48fe666827c140f5f8031e8d251e5ab0dff1c28437ed4013a39c7c61e34fbb34830e48ff2362443c2350bbe2fdc75f17f67a0285dd886041832957c0e62926bed15aeb2736387b3f89a15a624133eff824f5ad6c6a6680daabfb796760cada8bf9f91d1dbacfc2404c96cddd01860eb2572d64955d476ed976ae56c34fb2ada8f0e39086c772e951c0008d8c2e354681e69184106bc2d48680767b8b0ffb8ff3fe9e1b12f359a313678cc87413cc04b389eecd8ce52ed0702c48b39cde55a883298eed487ea7d747d7f638ea65fd31f4b38dd611d4e60d5e790425f8bc09f3b26b845a37c4525d166a7af7aa0f32590dc843362a783f937033f0be33337367328ce7b9ad7a06ac1c752019d761c8e34e3668cfa75dfdb0a4508eb594ac022f15a40a8722d6c7a6ccd13b6d1f37fe8a173b27cc4918c88b58a8604004624ce32100ae5784fd67d68dce8e42bf9826d1d1f7335b5e972536973c358ba12c80efc5798a6276d813a47e9f3d1e4a84fbf4acc1f26d916babd632077cd1df97e23fbf03b82621f8a0fc461e7b2df4299f987bb87fcfab202c80b79d3c0f572d3cd2bc9afde75e609522fe10bb7a33d2d9b6402a425becfc336a99b74c7c0f3a34f894a76f6ac246e72e74ff9acd06c6ab703d4f183b49143e7748652493396db021a3b3d7926196ec3fa55006697f0a025471eeb4e97fc5f854fb4"
+			  }
+			]
+		  },
+		  "offset": "d202964900000000d302964900000000d402964900000000d502964900000000"
+		}
+	  }
+	}
+	# "#
+	# , true, 5, true, true, false, false, false);
+	```
+	```
+	# mwc_wallet_api::doctest_helper_json_rpc_owner_assert_response!(
+	# r#"
+	{
+		"jsonrpc": "2.0",
+		"method": "get_stored_tx",
+		"id": 1,
+		"params": {
+			"token": "d202964900000000d302964900000000d402964900000000d502964900000000",
+			"tx": {
+				"stored_tx": "0436430c-2b02-624c-2032-570501212b00.mwctx"
+			}
+		}
+	}
+	# "#
+	# ,
+	# r#"
+	{
+		"id": 1,
+	  "jsonrpc": "2.0",
+	  "result": {
+		"Ok": {
+		  "body": {
+			"inputs": [
+			  {
+				"commit": "098778ce2243fa34e5876c8cb7f6dbbbd6a5649c1561973a807a6811941c12363c",
+				"features": "Coinbase"
+			  },
+			  {
+				"commit": "0910c1752100733bae49e877286835aab76d5856ef8139b6c6e3f51798aa461b03",
+				"features": "Coinbase"
+			  }
+			],
+			"kernels": [
+			  {
+				"excess": "000000000000000000000000000000000000000000000000000000000000000000",
+				"excess_sig": "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+				"features": "Plain",
+				"fee": "70000",
+				"lock_height": "0"
+			  }
+			],
+			"outputs": [
+			  {
+				"commit": "082967b3fe580cd110355010ef45450314fb067720db01b0e6873bb083d76708c9",
+				"features": "Plain",
+				"proof": "828bb24121aa0332c872062a42a8333c3ef81f8ae37d24053d953217368b3cada90410a50509a0b9fcbb5aded41397fc00ca1ff5acdac20d48afb0a3281d21e7026d32fdc6c5157461a35f98a809ffa09187c1e170ea24652ad213b7e4c9878654ac3dd9a8915eaf742db53182fcb42d2d341fbdfe8bd31bd001f4ff2c1ca9f9b1531da29137214f211edb7a5eb8f494cb8945f8527dd25bf7e698515043db4249540720008a708db5342230d05b069c094688ccb7c07d4a4a2293ea76cf999c555dc0ddc757891c360db1901bbb4dc20cae997f875f8de482d8160e05d60f9b0135e0fc313d8f953db78f1ea252449dd81cfa22dd895512ed39d566f0924542b543d25fc9fc7a819d228f3b0ee5e381f088f54893e86437dafc49dd923b3e6dff956ca843f951910379531fac9bb5fd01a182dd32a4c597f92da3c01af37cb9b0ec984500884438e74e54d7e76fa1ae7241d5050b13376310b24761634a6f6eb7cf000082f50ed7c1899d7918023d4f877586f964932a7af72e7a4984ddecfdd1921a2e1b80b00d6bd2e64a3f4cb6915a27a8d17a69d163cf45220a13fcddd15dc2bb91ae4f1b6a67224ab3b23e8d7d785df178ec78a84cf42cea086426f563822c8a4271a0b89bb21f84b643dbf1de21b6395039d673a376492767199fa36ccd9a13628ce61695424091acc16059450d59bc59fa7879e7306f5727217211b0264a6a560f886d520e41406ef45b1668805b88d246c5b2ca5a1762042c85be34fcd420ac3843f32236d079b4bd57d6b8d8013d9d18f8efb55e8e443cd9e1af9b144e7a56c8c6be0138af3b4a6c99bee9109bed2bce2e5145e736b125a2ec19aaf3fff713f6897fdd4158ce2ab04706b062ca2847bf70259c0fc4b0d390dc7fdaf0362047f775a912bd22da9d40f04d9790bcd5ece4b36b74c6c340b48c2926b916e8a9"
+			  },
+			  {
+				"commit": "0989d52e17cd07b2252e4317a5e2f92f74ead54e9baaad4b12d766c141f626dad3",
+				"features": "Plain",
+				"proof": "6f9368ccc85c67cbe63c343816667d60dd756619f6c7a531c6086183c74be557974e535d82f3a59bacc2bba17393266bee8e2853d2b6522b1320900e55ec4eaa06d9c3da0242fbf3269af9b7988e3004dc6dfefcede0405d7c8fd43e1b7312d2c36a71bcfe3ce478b1f364d7cbb077cb990115e0d24b3873c3d7c3eb7111ce2a37b595edd2b44990dc96c4a56feb1bb9f598335d95e35d3025ca8282e340f3795a7a07b90329b5f5563fa48fe666827c140f5f8031e8d251e5ab0dff1c28437ed4013a39c7c61e34fbb34830e48ff2362443c2350bbe2fdc75f17f67a0285dd886041832957c0e62926bed15aeb2736387b3f89a15a624133eff824f5ad6c6a6680daabfb796760cada8bf9f91d1dbacfc2404c96cddd01860eb2572d64955d476ed976ae56c34fb2ada8f0e39086c772e951c0008d8c2e354681e69184106bc2d48680767b8b0ffb8ff3fe9e1b12f359a313678cc87413cc04b389eecd8ce52ed0702c48b39cde55a883298eed487ea7d747d7f638ea65fd31f4b38dd611d4e60d5e790425f8bc09f3b26b845a37c4525d166a7af7aa0f32590dc843362a783f937033f0be33337367328ce7b9ad7a06ac1c752019d761c8e34e3668cfa75dfdb0a4508eb594ac022f15a40a8722d6c7a6ccd13b6d1f37fe8a173b27cc4918c88b58a8604004624ce32100ae5784fd67d68dce8e42bf9826d1d1f7335b5e972536973c358ba12c80efc5798a6276d813a47e9f3d1e4a84fbf4acc1f26d916babd632077cd1df97e23fbf03b82621f8a0fc461e7b2df4299f987bb87fcfab202c80b79d3c0f572d3cd2bc9afde75e609522fe10bb7a33d2d9b6402a425becfc336a99b74c7c0f3a34f894a76f6ac246e72e74ff9acd06c6ab703d4f183b49143e7748652493396db021a3b3d7926196ec3fa55006697f0a025471eeb4e97fc5f854fb4"
+			  }
 			]
 		  },
 		  "offset": "d202964900000000d302964900000000d402964900000000d502964900000000"
@@ -2355,13 +2931,36 @@ pub trait OwnerRpcV3 {
 	}
 	# "#
 	# , true, 1, false, false, false, false, true);
+	#
+	# mwc_wallet_api::doctest_helper_json_rpc_owner_assert_response!(
+	# r#"
+	{
+		"jsonrpc": "2.0",
+		"method": "scan",
+		"params": {
+			"token": "d202964900000000d302964900000000d402964900000000d502964900000000"
+		},
+		"id": 1
+	}
+	# "#
+	# ,
+	# r#"
+	{
+		"id": 1,
+		"jsonrpc": "2.0",
+		"result": {
+			"Ok": null
+		}
+	}
+	# "#
+	# , true, 1, false, false, false, false, true);
 	```
 	 */
 	fn scan(
 		&self,
 		token: Token,
 		start_height: Option<u64>,
-		delete_unconfirmed: bool,
+		delete_unconfirmed: Option<bool>,
 	) -> Result<(), Error>;
 
 	/**
@@ -2684,6 +3283,27 @@ pub trait OwnerRpcV3 {
 	}
 	# "#
 	# , true, 0, false, false, false, false, true);
+	#
+	# mwc_wallet_api::doctest_helper_json_rpc_owner_assert_response!(
+	# r#"
+	{
+		"jsonrpc": "2.0",
+		"method": "close_wallet",
+		"params": {},
+		"id": 1
+	}
+	# "#
+	# ,
+	# r#"
+	{
+		"id": 1,
+		"jsonrpc": "2.0",
+		"result": {
+			"Ok": null
+		}
+	}
+	# "#
+	# , true, 0, false, false, false, false, true);
 	```
 	*/
 
@@ -2699,6 +3319,29 @@ pub trait OwnerRpcV3 {
 		"method": "get_mnemonic",
 		"params": {
 			"name": null,
+			"password": ""
+		},
+		"id": 1
+	}
+	# "#
+	# ,
+	# r#"
+	{
+		"id": 1,
+		"jsonrpc": "2.0",
+		"result": {
+			"Ok": "fat twenty mean degree forget shell check candy immense awful flame next during february bulb bike sun wink theory day kiwi embrace peace lunch"
+		}
+	}
+	# "#
+	# , true, 0, false, false, false, false, true);
+	#
+	# mwc_wallet_api::doctest_helper_json_rpc_owner_assert_response!(
+	# r#"
+	{
+		"jsonrpc": "2.0",
+		"method": "get_mnemonic",
+		"params": {
 			"password": ""
 		},
 		"id": 1
@@ -2747,6 +3390,30 @@ pub trait OwnerRpcV3 {
 	}
 	# "#
 	# , true, 0, false, false, false, false, true);
+	#
+	# mwc_wallet_api::doctest_helper_json_rpc_owner_assert_response!(
+	# r#"
+	{
+		"jsonrpc": "2.0",
+		"method": "change_password",
+		"params": {
+			"old": "",
+			"new": "new_password"
+		},
+		"id": 1
+	}
+	# "#
+	# ,
+	# r#"
+	{
+		"id": 1,
+		"jsonrpc": "2.0",
+		"result": {
+			"Ok": null
+		}
+	}
+	# "#
+	# , true, 0, false, false, false, false, true);
 	```
 	*/
 	fn change_password(&self, name: Option<String>, old: String, new: String) -> Result<(), Error>;
@@ -2762,6 +3429,27 @@ pub trait OwnerRpcV3 {
 		"params": {
 			"name": null
 		},
+		"id": 1
+	}
+	# "#
+	# ,
+	# r#"
+	{
+		"id": 1,
+		"jsonrpc": "2.0",
+		"result": {
+			"Ok": null
+		}
+	}
+	# "#
+	# , true, 0, false, false, false, false, true);
+	#
+		# mwc_wallet_api::doctest_helper_json_rpc_owner_assert_response!(
+	# r#"
+	{
+		"jsonrpc": "2.0",
+		"method": "delete_wallet",
+		"params": {},
 		"id": 1
 	}
 	# "#
@@ -2863,10 +3551,31 @@ pub trait OwnerRpcV3 {
 	}
 	# "#
 	# , true, 0, false, false, false, false, true);
+	#
+	# mwc_wallet_api::doctest_helper_json_rpc_owner_assert_response!(
+	# r#"
+	{
+		"jsonrpc": "2.0",
+		"method": "get_updater_messages",
+		"params": {},
+		"id": 1
+	}
+	# "#
+	# ,
+	# r#"
+	{
+		"id": 1,
+		"jsonrpc": "2.0",
+		"result": {
+			"Ok": []
+		}
+	}
+	# "#
+	# , true, 0, false, false, false, false, true);
 	```
 	*/
 
-	fn get_updater_messages(&self, count: u32) -> Result<Vec<StatusMessage>, Error>;
+	fn get_updater_messages(&self, count: Option<u32>) -> Result<Vec<StatusMessage>, Error>;
 
 	/**
 	Networked version of [Owner::get_mqs_address](struct.Owner.html#method.get_mqs_address).
@@ -2947,8 +3656,6 @@ pub trait OwnerRpcV3 {
 		"method": "retrieve_payment_proof",
 		"params": {
 			"token": "d202964900000000d302964900000000d402964900000000d502964900000000",
-			"refresh_from_node": true,
-			"tx_id": null,
 			"tx_slate_id": "0436430c-2b02-624c-2032-570501212b00"
 		},
 		"id": 1
@@ -2961,27 +3668,26 @@ pub trait OwnerRpcV3 {
 	  "jsonrpc": "2.0",
 	  "result": {
 		"Ok": {
-		  "amount": "2000000000",
-		  "excess": "08b3b8b83c622f630141a66c9cad96e19c78f745e4e2ddea85439f05d14a404640",
-		  "recipient_address": {
-			"public_key": "xmgceW7Z2phenRwaBeKvTRZkPMJarwLFa8h5LW5bdHKucaKTeuE2",
-			"domain": "",
-			"port": null
-		  },
-		  "recipient_sig": "30440220050ccd7244a8e1bcad8724a26bef6e0bc3df85f09dfc41870635711627955c4c02202b3d3599a7371bcc685315876c54cdf956a8c990ce6526f6be8e50591bde3be2",
-		  "sender_address": {
-			"public_key": "xmgwbyjMEMBojnVadEkwVi1GyL1WPiVE5dziQf3TLedHdrVBPGw5",
-			"domain": "",
-			"port": null
-		  },
-		  "sender_sig": "3045022100945b57de1e8b9f7863c4f4c5698d5617ffa55748c80a8324729f98ce5ef86509022063f6bc511d80046f6f21c9476344ed8d948234cc32a0b022d720161798e09861"
+		  "address": "xmgceW7Z2phenRwaBeKvTRZkPMJarwLFa8h5LW5bdHKucaKTeuE2",
+		  "amount": 2000000000,
+		  "challenge": "",
+		  "fee": 70000,
+		  "inputs": [[9,135,120,206,34,67,250,52,229,135,108,140,183,246,219,187,214,165,100,156,21,97,151,58,128,122,104,17,148,28,18,54,60],[9,16,193,117,33,0,115,59,174,73,232,119,40,104,53,170,183,109,88,86,239,129,57,182,198,227,245,23,152,170,70,27,3]],
+		  "key": [178,214,169,41,51,242,104,31,198,94,249,72,242,14,219,56,98,255,165,45,172,150,214,162,224,22,108,170,88,110,184,180],
+		  "message": "09bbe0e251ebd77edd17c6407778e816112433a31eed6a740278d4471fcacaee97xmgwbyjMEMBojnVadEkwVi1GyL1WPiVE5dziQf3TLedHdrVBPGw52000000000",
+		  "outputs": [[9,137,213,46,23,205,7,178,37,46,67,23,165,226,249,47,116,234,213,78,155,170,173,75,18,215,102,193,65,246,38,218,211]],
+		  "signature": [68, 175, 196, 85, 201, 228, 112, 2, 167, 97, 186, 39, 196, 250, 146, 156, 239, 61, 35, 152, 24, 216, 221, 104, 120, 139, 149, 23, 146, 223, 16, 50, 100, 28, 62, 114, 68, 215, 49, 42, 65, 82, 234, 130, 184, 231, 76, 108, 88, 18, 94, 206, 33, 64, 54, 33, 150, 190, 112, 211, 94, 54, 161, 169],
+		  "slate_message": "{\"destination\":{\"public_key\":\"xmgwbyjMEMBojnVadEkwVi1GyL1WPiVE5dziQf3TLedHdrVBPGw5\",\"domain\":\"\",\"port\":null},\"encrypted_message\":\"2e14c3e33f4c7948811f706469d8081aec26e4fa002456a97ad4e98527ed1618dc7ba693697f8849ebd4576d2d73a55ec81aa0508750b34a804f54531c91f7c94f69dca0679471cb61520515d8b02993f8d1d27b0cb3aebb1bed5fb4e06753d14b40fbcd9d9d22391fdf83fa1a8bd471e15d83e9af83ae3dfd09715e7d7ac353dc4a66486279d6911d9490d9417be9dd6837ac85e603bc50e04b35047c8cc6f27eac6681f514f0dd654cb4d3d0c84eedfd54cbf7d23818fa63fd5736376135ec5c9e5f95c619def8acd9788cf786ea966ab816ea668aed15c5bc063a0a8780aa040c2d2f92e4849f5ff897200092d654f59a169572e886ee6dd60c9937d1b6742b5d893ed395fb794911334ded61339f3e07a85aab598b002d51db412dc16e99dedf57e050697356a907bff460bcf6bca41fb9ad4a29215fb2ce994457a92ac7f8d894036db723be0961d290b675dd11a8bf44596ecf65e7270a5c22271ece96c2ae22e1f65917867750ecb46a3855a6ebae2bb8731304abee14d1ee1595a81625f2350d27b389703114efec85915c7ba0ab7406695c205431bca9764d5378a55cce52ab027627a59509792625bee934453569d04a54a18f8d8f33a596b1e0b65fbf7cd166de7268cf3fda3227fa308665553b69b62b95031d5ca46ab3d536da09e90e21d82eb2921dcabf3ffc46ac68ec8c2b1c5e4119545c5b9ff956553f166e8580775e2e3c5646e880d4c41f43206de7e2d2ccb8145406f404681fadca647f9b5b62d76f5ff4375f7eed7033591f17317fef2198c7c6b708fbf4dd4da34e5b7bdef8309bb49dc568d7a3d5a6b1346661c1b3fe0aefdaa1657197eb5659c35587f3c732e59657eb5f1ae52e8c84972f945aaa32ad33a9a917257d661fb0efcf0d09e7000039d91886e1126b8cdddbcf021ed07ebb6f8b57a546efdc1b09830feed99f192171a299b064123f290088cd3fa187c9c847fb5b9f1bd84c3e2f7741a591bf7a889b9b75efd75749d5fd90865ee149abaabf7784d9dd19277ca45ff89ce6c2fd298158baf706b944b7d411e530d1f93d4ef640d43dbef3dd71192fc200beb191ad158c69729ace15a7e7cd0861033e1027edc7212cd50c5b494193f5e11f38cf522284ef48aa680f006d06afdafd5de6ccef6500b223e28fc891b72e089d09b33e7dda7409389ad3cbed2919e569242cb1714c538cc7a7bfc3a1fecef8888c2cf9eabc33f75da2202801364c8f99eef4a4accaa1b9be7bab31fd58b9db56e622bc21ddbc0bced3e2141ebbc72ef777e0901064c0d27b11cfd121d9703736109944e318ee9dded5a7c51d5c8cf46eb1f1fada2912d0e404c604ba74de974544e25b6435111083d9d3871e06d592527d51c043552d9074a5810d2ac0cc73af4239034eaec08f79190753dc020d6464916ec752d930283ad347615f95d5378362b33e8914cde7d0713939773ee39534c565261074df694e139749366fc10470fc23e326fbd58adbb2b4dc75bd2866969ade7b697627d6a3737458e6bf433cb147fc7dde57f965939253c79b7d6d6b9c52a1caf38a3241c1959fa1f85de60479285fa01a37de5a4dd9f88635cad41b7f346bb36999047a9f6e79936e153c700b3618f2bd881978671bccbc78551eede4dae28d648ed701466c528c56bb4f62cff5312c785addb218ccd7798742cdde2f2958fb7bb6ed8e7cd4a406ad8b933250abead39d6267c38f9fa8254805f262588c367e3f4e289245a9796e43c0c6b9243d37c1c7c150e7adb23c074489cf7c2e556871aacb5cc124184f9494412950b9e530158e574b62f91e5145841f4a0107ec2ea36e23dfaf36f4ce3bd88b73347a1cafc8965f6aa5feadea13159e60c800a9ef79eeb3ac5c35bb1102dc264117702facc37cd257a915c9819b98e548dfc8f0b9eba3565a27ed78afad4da7b7cf34207fcaea7797b84ec738c7a98bc7b94778c35f7f7054c3b2501eb9e01d9e0a6c78b0fed897129cca148eb95f2664c712adaa345486359fa09920e4965752137d5a01a2212a307f1771cb28e83b9dde774755fd6b1342ff193a52988a33dea7bb8134b8c8a312e09c74bd3523ea8ab97f091f8f472af1eaaf8dcced3360b9ce4dfe6c0ba9571e206f402b661c575ceaa1ae53c2100d4914df2fc501f0c1d91393ef34bbafd1c4547ef997f756b9161e9fb3332b29ab5f2ce82a7f077d1ef1da59d0a1f77b38daa150ee9bf3227a72b4bf20913d5f9003b312fabd9be7512033fdc5d43a70a655ad97a53bd56e9850d684ec9160508d397b185f55581f93d60c0c7f52cd08c4ded24707c103573e527c1e79925a53e3747a0263c5e4d81a49dec13f10b497e371f32875fa38d6e33f4fa240a66003db075420f822870f79f6512441a52966f1bdd3af0108c831ad1c02be00bedcbd39b55b0c9af843e64f905d86e4ad88a1e3f489ba18004fd77c08077295e6a00baf566e0bb48a7400778e9f2893cf3f4c052d128cdc94c6378e82603c5e2e0bf2dd00650e719961878ababaaf768c7f9dd54ee5d4697280a28aa3c59b70d89b8c6b1e78e535b6502229e25f014f4ab326a65f9afa8d393cf18f7ddca848b9d6272214139b736e32a130503c3c7a172f7a426174b1fdc1b3438c88fe90fcd1e423474da105cc4f4e373ca5e084d4535ea25f7fe3cf0a57c79a0a042f4df9f036f4c3263dbba92794b8f029d904864870f9ba4e5fd045a1661617d7fc3fe78e0c70f21588722e551fc4fc5fa04d2f05b203dbe626bdd42019e50b75b91ff94fdcbb943b127067a0876bb1c1be9578ca5e55d5b161c6b30e77452ca0096ada434d39534399ecdaa5597e6271268fb0f2b83fea8285f7abd9c3e212c7ca3dc8622beedb1de611a0de94d6066e0f9579dd736164982a3d743ffbe5d7d66c9f43f5c5cfddeaca141be180aa7c3317477c00c4cee654ab9a9f421deec909f6892cfe52577f1f919e30391546b4024e6c0b06cbeb98637eb666262d0df2346d032df2ed4f6928ba9423104f4894d0a22bd44f96b4de9e53fecf78bba347702b71ce2e080b04b3caebb76076aaa7b1d28fdad52fc0f06f736aa0fa334b35a816c8cd1629f7e035dfe9e8738087b408724ff4b2572011ee54ea3ff97dba5531a5a7fc3a3f4e9e4cfca3348dc929ff856036464f6e8aa7a10f0e744a435d501cdaf41a2e0a16f8c396ba5d15b576be1478cc90a8718f1fd435e556e4b4b6f86cfae2aa4536a38f2dd4bd6cdfc2c6d171e9b53e7c41ce190e912402415b69f72f64be33a69a6c163e00012c1c035c3a3083742036047b606d114e8ab844c02c697a97b09283d1fd7540d85f6b09b14a34f985a7f8cd3b70fc3ea38d2faf958f4d3c7698261a37ba1db3387f235bf1a7a39098a36e2c6666b76041a9006af750ed9dd0677e2b9df00d4148bd2f1818c0b125bc934892bbb29c931ab2af37d4f3fdcffab631e965be93f3bada4d9ed30cef1e0feb99739c35fe69a0041db29fb35f324dc363c76d0d2b2a6ba9f219f1d1b7ade03f01804656df86caa936b2895b6e988afc5c7f51b76f7888f1b3c7b00617abb3f2185a5c8a38d273f62e35e9767f7705573ce778d0b6d3184bd8628f0fd906ae9f55859fbb577a29940790c5375aa2a236bbea90e59a7762b06b0d8bf8fcbd989d35481617d70a9b94e5db9daf5e68591cf19252fe0184369cf3b294329aea728f71f6e0f0baaf1521239bfda24396da109a83581c48b005960fe335a7ff9f00544f50b0151cfe586bb954134b254288e0b024a108909a7a7b4c31c442bf43fb42ea643a9b3bc84b5deaf6bab5a0d9a4fd03a566fe917a770c2a3e0fdcb50a913e2682207b28db789f3f56f1a27ad1aea4dfcfeeeb9057721f4855ab80c6e8997530b607dbc11a873c23dc534464a5641e494dc37dc9e6e2b30f053c0419a6d323105de2da807aa41e4829b6e9c897d20eccb80d90419e6ae13ceff6974c986a590c6cd7ab5a19f661f86cf65ea473ef774a4aa72c4875fa8e4e45e7d70a1d062b71c373a33fa65ca95940d88b758e8c1a007d64cf539940d4d2f0785097c72c576611a30af70d0bf3eeaf22a31b5033d767573f0c7e3b3299ab9b7cb944798f9727a47ee7f27d20b52468cf4172ec7fa77c8aa3c415b5e319619f726d58bc8041498664b4435d07b95cf0641541d35a24669802bdb9615fcdf9ac92e6fc808d2917265e64facc8561d01e56739e0b7dadeeae8b1b918ac05f0a3068c24cdbf716ce860ddc40136c8aebdffcab943230fd853fef269477673192939d3ef1e3792a91b3598f4d10fbd37f5a92effa9c44916fd43fad768f22b8c4e6fa93500b88949292ecfe848938478dd19f3d610599033b267a563fb7279080bbc92e092c72867f806bf86edc901b3fc8c203c46fe516f493527eb08c6fc5153811b25aa27b57a32f1fb5933c84d28bdf3a847151051e8eb38f775a51247ff27ac532eaf41a001c0af37f242cb26186846268855975b8e0566ec8aae7545077096792feeed03db23b1c1057870769a250205ceecc737a5a8f2ef014ccc4dae9c8a35a0f81be3c00119f72e61138ef19072d1cd7e9a713fdf4d8f75c96b591cfddc0bb13515d23d5a1c6a45bf6693faaa5870c1e15951f7de5ee07db4de4c22c9ca10660d9c55a8786fc0a5c143e07b2e5cea1ecb20dd8f01779d2d7ea66e4c3601fabe2a818e51dbcd5677ec7b7f898037fb6ecc35a7cb7ec4aeeb4aba462eece7ba995266ddd995d3fd1953ac66bc0f70abc846608153e55ca50ea44d1182ac7ff31f44a9da46321f033e21f623195c66fc288b4f786cedc43efcd6af6aa912de3d4d3a9ce44ae8f35a745b739cd7469be4f9e5cf188ed4bca89b0994d67bc2118bca91686fc0638cae1b1d2e93ed97ec603c9293c015cfc4e51988cbe511ba090111c600355a9f4a39e1e419fa186f733f6531470b2ad38f79d104acdbc930f2a4c2c1cf7736c443fc277387a6f0a75cec35eb7cea5dd930b5789e1912f07faab45341e83cb68f8caca1651c00212221938f461bbfc5b6ee5b2bbab368965352677f31cfd4033941d2f47705a5d8b07b70a3da15fda8d65fc0b8996cf5c998d1c12720a81059b4c57c6d9d48a835896c815413b7f9564e0fce38d07dbeb742d822c0f4011d58796e6b7a752098723b80ac08bdc36db326718b87ba6da3ce050d7b35d826654ce8c52fda834136015d148d73ff78743107511e27459024a5d056efd7210bf0079cfd53836276d41a8f8727d3f9873d387384072fa711689fe9b29b2586c4f61f4de5c8ffd65e9c1a63bf039ea8aeebbf3149e73c1ab2ac5505f5b019af9d9859f3b832a50e8b43109c33904a8b6f85355ba56e8c3faf416148357c94b8893fe3aea15e10b80df0269ce97c729516fa5c29410dd1bf4f96617ae72ccc0c5f4e6b8a9011a46c1521bf1116073006430b49c53589a65eda0508b46683c5c88adb267d04e1864aa54daea4775751c4900ed46e548bd59269cac179fca9ecad75bcdf0b940ce4bc301ee8b4b44c3061798bf936aebfeed19c66babb9f8f15dd1f09ce45985271b0b44b8fdedc41f93189a5c2dacd2f026ed00861500a8266aba5b1e862d9a84be48a4038cdb48be228d194f06b9c07b96ec00ea181ab8884d36dff15187d8cbd39f376e0c261df365f1598ed238df34f8c3b6e9f0991d0d91baad8442870b75f9c8d6e7db21b50c3aafc0c867c8d174b64d5478f29bd78ece430f6e55bf190a1ee847ed7312f3eb625ab569759ec5f43ecfbf163ed0d903de1e35edd088213c8a64ab29c49e2e6277132b4a613f4037e1fbe5607e8139f9c8a16952bfc80f8b345297979bfe28fa01f65b8bb7833cff5e85a9fa7d4befb115a312bab1207caaf9848aeee0fd73e07b5aa2d858a90953fd3dfa8c52f1d64a742161d2d573abc6d2074701a13b5dc301a66b9ca9e28a38b1a4df96b2b2c537565ca383024490e5805fca97d4a66b564a6080d41f6581a3bb2b82f2b2d19d134d47ef62c4dbe3056c922ae75a994ec4d83ea3c14c8319a8b2da3c4c3aec7ba220f410e10dfae20229d5febe5671a99501d5ecc15cf4133d2789dfce825df42babfc7b05ce782b41019799afa375909e0618d26eca8c95bad5d167464ff8f8541f331e6c0d77c91b65d76473f9b60988bd27f19a43e4c575d51f92a6723586d555c7e11c261d0edbabf8c36fb89bf2d32001849adb7538be9567c9d0e6c3529ab2cfe5595b8f8d1d28206162fea6f710c1fa0090fe87e960e5ce159fa453b78ff80569914f07d055f0ceba2ef0de76f34875f6ee1e2b20930387195dc6fec5f0cb4735a7ec84a779f038736fc679f0abf1f3a1f9c6a42a131bd18f132de24d81d126b5f6253f9e698fddd4ed9aa8c86852e95e3cc3b344fe694f7984b4481f0a3ddd58cf7451ef51a235ea0fc9684cea495012600c9ee2d353fe895932b972c23b05911733d0aaf79ba41a4b3e7ce65a177024d8cec021eef3585238baeeeab2ff051471b2222d64292b16e0e9761e590f9e2fb90a0efa340cd1f2b4439bf916ba05725d12d5192dc22bf447167050b562bb014bfce93f66ffbfa3fe0ded225ef7c87536e06fe0efeba1a2578010a6d16a546945e05f15aeb3497517d8c4bed8da1b3eed576d90592501d2e25488bc1e0185246873889e5d74e4b411f1984229aeee051f10738536bd5355f29af8de2eb5921b2ed0c2c3b12cbe8ef73f958990049367c6baa1e80254a24c012626d4f52dc596548546039d221dd176ea8a2b7cf70204493e496ccd44642bbe1000552f56ec6fa06e1cf235d3c17beda3a9e30b339f0f462566f67c99a0e61f7166fc107debe73da6b01dd0695359f49edd9c80729a68617bc706bed99c68ffa44e96a4875c8dbf189023b9dcd77696c2d6\",\"salt\":\"d3d4d5d6d7d8d9da\",\"nonce\":\"dbdcdddedfe0e1e2e3e4e5e6\"}",
+		  "tor_proof_signature": null,
+		  "tor_sender_address": null,
+		  "version": "version2"
 		}
 	  }
 	}
 	# "#
 	# , true, 5, true, true, true, true, false);
 	#
-	# // Comapact slate case, kernel is different now.
+	# // Compact slate case, kernel is different now.
 	# mwc_wallet_api::doctest_helper_json_rpc_owner_assert_response!(
 	# r#"
 	{
@@ -2989,7 +3695,6 @@ pub trait OwnerRpcV3 {
 		"method": "retrieve_payment_proof",
 		"params": {
 			"token": "d202964900000000d302964900000000d402964900000000d502964900000000",
-			"refresh_from_node": true,
 			"tx_id": null,
 			"tx_slate_id": "0436430c-2b02-624c-2032-570501212b01"
 		},
@@ -3003,21 +3708,46 @@ pub trait OwnerRpcV3 {
 	  "jsonrpc": "2.0",
 	  "result": {
 		"Ok": {
-		  "amount": "2000000000",
-		  "excess": "09eac5f5872fa5e08e0c29fd900f1b8f77ff3ad1d0d1c46aeb202cbf92363fe0af",
-		  "recipient_address": {
-			"public_key": "xmgceW7Z2phenRwaBeKvTRZkPMJarwLFa8h5LW5bdHKucaKTeuE2",
-			"domain": "",
-			"port": null
-		  },
-		  "recipient_sig": "304402204417c3b64709c7e38197103b6979dacee4e41c3ee44d89ea75191f553e2bbcc2022044c52df100fffd080c95575c92329b6ddbd0c77545e31ee439112655918fe0ee",
-		  "sender_address": {
-			"public_key": "xmgwbyjMEMBojnVadEkwVi1GyL1WPiVE5dziQf3TLedHdrVBPGw5",
-			"domain": "",
-			"port": null
-		  },
-		  "sender_sig": "3044022001d10e4e1fd303748120a45cfcdedcd8b1abc1ffe8ff59d35ddb2ec5b7c2e1a902207dab490bd26d16784933724c559e5a1e4dc56a6c0941f4dd70a22b0c4cfbcc40"
+		  "address": "xmgceW7Z2phenRwaBeKvTRZkPMJarwLFa8h5LW5bdHKucaKTeuE2",
+		  "amount": 2000000000,
+		  "challenge": "",
+		  "fee": 70000,
+		  "inputs": [[9, 135, 120, 206, 34, 67, 250, 52, 229, 135, 108, 140, 183, 246, 219, 187, 214, 165, 100, 156, 21, 97, 151, 58, 128, 122, 104, 17, 148, 28, 18, 54, 60], [9, 16, 193, 117, 33, 0, 115, 59, 174, 73, 232, 119, 40, 104, 53, 170, 183, 109, 88, 86, 239, 129, 57, 182, 198, 227, 245, 23, 152, 170, 70, 27, 3]],
+		  "key": [178, 214, 169, 41, 51, 242, 104, 31, 198, 94, 249, 72, 242, 14, 219, 56, 98, 255, 165, 45, 172, 150, 214, 162, 224, 22, 108, 170, 88, 110, 184, 180],
+		  "message": "09eac5f5872fa5e08e0c29fd900f1b8f77ff3ad1d0d1c46aeb202cbf92363fe0afxmgwbyjMEMBojnVadEkwVi1GyL1WPiVE5dziQf3TLedHdrVBPGw52000000000",
+		  "outputs": [[9, 137, 213, 46, 23, 205, 7, 178, 37, 46, 67, 23, 165, 226, 249, 47, 116, 234, 213, 78, 155, 170, 173, 75, 18, 215, 102, 193, 65, 246, 38, 218, 211]],
+		  "signature": [68, 23, 195, 182, 71, 9, 199, 227, 129, 151, 16, 59, 105, 121, 218, 206, 228, 228, 28, 62, 228, 77, 137, 234, 117, 25, 31, 85, 62, 43, 188, 194, 68, 197, 45, 241, 0, 255, 253, 8, 12, 149, 87, 92, 146, 50, 155, 109, 219, 208, 199, 117, 69, 227, 30, 228, 57, 17, 38, 85, 145, 143, 224, 238],
+		  "slate_message": "{\"destination\":{\"public_key\":\"xmgwbyjMEMBojnVadEkwVi1GyL1WPiVE5dziQf3TLedHdrVBPGw5\",\"domain\":\"\",\"port\":null},\"encrypted_message\":\"2e14c3e33f4c7948811f706469d8081aec26e4fa002456a97ad4e98527ed1618dc7ba693697f8849ebd4576d2d73a55ec81aa0508750b34a804f54531c91f7c94f69dca0679471cb61520515d8b02993f8d1d27b0cb3aebb1bed5fb4e06753d14b40fbcd9d9d22391fdf83fa1a8bd471e15d83e9af83ae3dfd09715e7d7ac353dc4a66486279d7911d9490d9417be9dd6837ac85e603bc50e01c31072d8d96f326fa33d2f647a6da314de3db80c240bca25dcaf5866d1af936f85536343c62e854cd0c93974adcfdff8e298cf38de9c462e940e333d9bb1197bc063a0a8780aa040c2d2f92e4849f5ff897200092d654f59a169572e886ee6dd60c9937d1b6742b5d893ed395fb794911334ded61339f3e07a85aab598b002d51db412dc16e99dedf57e050697356a907bff460bcf6bca41fb9ad4a29215fb2ce994457a92ac7f8d894036db723be0961d290b675dd11a8bf44596ecf65e7270a5c22271ece96c2ae22e1f65917867750ecb46a3855a6ebae2bb8731304abee14d1ee1595a81625f2350d27b389703114efec85915c7ba0ab7406695c205431bca9764d5378a55cce52ab027627a59509792625bee934453569d04a54a18f8d8f33a596b1e0b65fbf7cd166de7268cf3fda3227fa308665553b69b62b95031d5ca46ab3d536da09e90e21d82eb2921dcabf3ffc46ac68ec8c2b1c5e4119545c5b9ff956553f166e8580775e2e3c5646e880d4c41f43206de7e2d2ccb8145406f404681fadca647f9b5b62d76f5ff4375f7eed7033591f17317fef2198c7c6b708fbf4dd4da34e5b7bdef8309bb49dc568d7a3d5a6b1346661c1b3fe0aefdaa1657197eb5659c35587f3c732e59657eb5f1ae52e8c84972f945aaa32ad33a9a917257d661fb0efcf0d09e7000039d91886e1126b8cdddbcf021ed07ebb6f8b57a546efdc1b09830feed99f192171a299b064123f290088cd3fa187c9c847fb5b9f1bd84c3e2f7741a591bf7a889b9b75efd75749d5fd90865ee149abaabf7784d9dd19277ca45ff89ce6c2fd298158baf706b944b7d411e530d1f93d4ef640d43dbef3dd71192fc200beb191ad158c69729ace15a7e7cd0861033e1027edc7212cd50c5b494193f5e11f38cf522284ef48aa680f006d06afdafd5de6ccef6500b223e28fc891b72e089d09b33e7dda7409389ad3cbed2919e569242cb1714c538cc7a7bfc3a1fecef8888c2cf9eabc33f75da2202801364c8f99eef4a4accaa1b9be7bab31fd58b9db56e622bc21ddbc0bced3e2141ebbc72ef777e0901064c0d27b11cfd121d9703736109944e318ee9dded5a7c51d5c8cf46eb1f1fada2912d0e404c604ba74de974544e25b6435111083d9d3871e06d592527d51c043552d9074a5810d2ac0cc73af4239034eaec08f79190753dc020d6464916ec752d930283ad347615f95d5378362b33e8914cde7d0713939773ee39534c565261074df694e139749366fc10470fc23e326fbd58adbb2b4dc75bd2866969ade7b697627d6a3737458e6bf433cb147fc7dde57f965939253c79b7d6d6b9c52a1caf38a3241c1959fa1f85de60479285fa01a37de5a4dd9f88635cad41b7f346bb36999047a9f6e79936e153c700b3618f2bd881978671bccbc78551eede4dae28d648ed701466c528c56bb4f62cff5312c785addb218ccd7798742cdde2f2958fb7bb6ed8e7cd4a406ad8b933250abead39d6267c38f9fa8254805f262588c367e3f4e289245a9796e43c0c6b9243d37c1c7c150e7adb23c074489cf7c2e556871aacb5cc124184f9494412950b9e530158e574b62f91e5145841f4a0107ec2ea36e23dfaf36f4ce3bd88b73347a1cafc8965f6aa5feadea13159e60c800a9ef79eeb3ac5c35bb1102dc264117702facc37cd257a915c9819b98e548dfc8f0b9eba3565a27ed78afad4da7b7cf34207fcaea7797b84ec738c7a98bc7b94778c35f7f7054c3b2501eb9e01d9e0a6c78b0fed897129cca148eb95f2664c712adaa345486359fa09920e4965752137d5a01a2212a307f1771cb28e83b9dde774755fd6b1342ff193a52988a33dea7bb8134b8c8a312e09c74bd3523ea8ab97f091f8f472af1eaaf8dcced3360b9ce4dfe6c0ba9571e206f402b661c575ceaa1ae53c2100d4914df2fc501f0c1d91393ef34bbafd1c4547ef997f756b9161e9fb3332b29ab5f2ce82a7f077d1ef1da59d0a1f77b38daa150ee9bf3227a72b4bf20913d5f9003b312fabd9be7512033fdc5d43a70a655ad97a53bd56e9850d684ec9160508d397b185f55581f93d60c0c7f52cd08c4ded24707c103573e527c1e79925a53e3747a0263c5e4d81a49dec13f10b497e371f32875fa38d6e33f4fa240a66003db075420f822870f79f6512441a52966f1bdd3af0108c831ad1c02be00bedcbd39b55b0c9af843e64f905d86e4ad88a1e3f489ba18004fd77c08077295e6a00baf566e0bb48a7400778e9f2893cf3f4c052d128cdc94c6378e82603c5e2e0bf2dd00650e719961878ababaaf768c7f9dd54ee5d4697280a28aa3c59b70d89b8c6b1e78e535b6502229e25f014f4ab326a65f9afa8d393cf18f7ddca848b9d6272214139b736e32a130503c3c7a172f7a426174b1fdc1b3438c88fe90fcd1e423474da105cc4f4e373ca5e084d4535ea25f7fe3cf0a57c79a0a042f4df9f036f4c3263dbba92794b8f029d904864870f9ba4e5fd045a1661617d7fc3fe78e0c70f21588722e551fc4fc5fa04d2f05b203dbe626bdd42019e50b75b91ff94fdcbb943b127067a0876bb1c1be9578ca5e55d5b161c6b30e77452ca0096ada434d39534399ecdaa5597e6271268fb0f2b83fea8285f7abd9c3e212c7ca3dc8622beedb1de611a0de94d6066e0f9579dd736164982a3d743ffbe5d7d66c9f43f5c5cfddeaca141be180aa7c3317477c00c4cee654ab9a9f421deec909f6892cfe52577f1f919e30391546b4024e6c0b06cbeb98637eb666262d0df2346d032df2ed4f6928ba9423104f4894d0a22bd44f96b4de9e53fecf78bba347702b71ce2e080b04b3caebb76076aaa7b1d28fdad52fc0f06f736aa0fa334b35a816c8cd1629f7e035dfe9e8738087b408724ff4b2572011ee54ea3ff97dba5531a5a7fc3a3f4e9e4cfca3348dc929ff856036464f6e8aa7a10f0e744a435d501cdaf41a2e0a16f8c396ba5d15b576be1478cc90a8718f1fd435e556e4b4b6f86cfae2aa4536a38f2dd4bd6cdfc2c6d171e9b53e7c41ce190e912402415b69f72f64be33a69a6c163e00012c1c035c3a3083742036047b606d114e8ab844c02c697a97b09283d1fd7540d85f6b09b14a34f985a7f8cd3b70fc3ea38d2faf958f4d3c7698261a37ba1db3387f235bf1a7a39098a36e2c6666b76041a9006af750ed9dd0677e2b9df00d4148bd2f1818c0b125bc934892bbb29c931ab2af37d4f3fdcffab631e965be93f3bada4d9ed30cef1e0feb99739c35fe69a0041db29fb35f324dc363c76d0d2b2a6ba9f219f1d1b7ade03f01804656df86caa936b2895b6e988afc5c7f51b76f7888f1b3c7b00617abb3f2185a5c8a38d273f62e35e9767f7705573ce778d0b6d3184bd8628f0fd906ae9f55859fbb577a29940790c5375aa2a236bbea90e59a7762b06b0d8bf8fcbd989d35481617d70a9b94e5db9daf5e68591cf19252fe0184369cf3b294329aea728f71f6e0f0baaf1521239bfda24396da109a83581c48b005960fe335a7ff9f00544f50b0151cfe586bb954134b254288e0b024a108909a7a7b4c31c442bf43fb42ea643a9b3bc84b5deaf6bab5a0d9a4fd03a566fe917a770c2a3e0fdcb50a913e2682207b28db789f3f56f1a27ad1aea4dfcfeeeb9057721f4855ab80c6e8997530b607dbc11a873c23dc534464a5641e494dc37dc9e6e2b30f053c0419a6d323105de2da807aa41e4829b6e9c897d20eccb80d90419e6ae13ceff6974c986a590c6cd7ab5a19f661f86cf65ea473ef774a4aa72c4875fa8e4e45e7d70a1d062b71c373a33fa65ca95940d88b758e8c1a007d64cf539940d4d2f0785097c72c576611a30af70d0bf3eeaf22a31b5033d767573f0c7e3b3299ab9b7cb944798f9727a47ee7f27d20b52468cf4172ec7fa77c8aa3c415b5e319619f726d58bc8041498664b4435d07b95cf0641541d35a24669802bdb9615fcdf9ac92e6fc808d2917265e64facc8561d01e56739e0b7dadeeae8b1b918ac05f0a3068c24cdbf716ce860ddc40136c8aebdffcab943230fd853fef269477673192939d3ef1e3792a91b3598f4d10fbd37f5a92effa9c44916fd43fad768f22b8c4e6fa93500b88949292ecfe848938478dd19f3d610599033b267a563fb7279080bbc92e092c72867f806bf86edc901b3fc8c203c46fe516f493527eb08c6fc5153811b25aa27b57a32f1fb5933c84d28bdf3a847151051e8eb38f775a51247ff27ac532eaf41a001c0af37f242cb26186846268855975b8e0566ec8aae7545077096792feeed03db23b1c1057870769a250205ceecc737a5a8f2ef014ccc4dae9c8a35a0f81be3c00119f72e61138ef19072d1cd7e9a713fdf4d8f75c96b591cfddc0bb13515d23d5a1c6a45bf6693faaa5870c1e15951f7de5ee07db4de4c22c9ca10660d9c55a8786fc0a5c143e07b2e5cea1ecb20dd8f01779d2d7ea66e4c3601fabe2a818e51dbcd5677ec7b7f898037fb6ecc35a7cb7ec4aeeb4aba462eece7ba995266ddd995d3fd1953ac66bc0f70abc846608153e55ca50ea44d1182ac7ff31f44a9da46321f033e21f623195c66fc288b4f786cedc43efcd6af6aa912de3d4d3a9ce44ae8f35a745b739cd7469be4f9e5cf188ed4bca89b09e4e61b9221fb1af4182f9046a9fbdb0d3bd6fd62c920dce2e625506f51e579ed8ec5149a5924449615600fcf5f6cb4e4497f7d1a162fe074427e2aa38a2c5414acdbc930f2a4c2c1cf7736c443fc277387a6f0a75cec35eb7cea5dd930b5789e1912f07faab45341e83cb68f8caca1651c00212221938f461bbfc5b6ee5b2bbab368965352677f31cfd4033941d2f4774585cda51e50b6af0588c8830ad088192935bce8d4f407e0b815fc81d07968e8689805d97c3154d387ccc32e5a2b3dd008bed2924d42100431182d092e5bdaf52098723b80ac08bdc36db326718b87ba6da3ce050d7b35d826654ce8c52fda834136015d148d73ff78743107511e27459024a5d056efd7210bf0079cfd53836276d41a8f8727d3f9873d387384072fa711689fe9b29b2586c4f61f4de5c8ffd65e9c1a63bf039ea8aeebbf3149e73c1ab2ac5505f5b019af9d9859f3b832a50e8b43109c33904a8b6f85355ba56e8c3faf416148357c94b8893fe3aea15e10b80df0269ce97c729516fa5c29410dd1bf4f96617ae72ccc0c5f4e6b8a9011a46c1521bf1116073006430b5cb5a05ce32bbf05d831c6d3b558fa5e23387164462fc0081be162477481205be12e24be608779dad16cac89fcd8208c6a3e411c614c650bd8d4a41c5594dc9ed936aebfeed19c66babb9f8f15dd1f09ce45985271b0b44b8fdedc41f93189a5c2dacd2f026ed00861500a8266aba5b1e862d9a84be48a4038cdb48be228d194f06b9c07b96ec00ea181ab8884d36dff15187d8cbd39f376e0c261df365f1598ed238df34f8c3b6e9f0991d0d91baad8442870b75f9c8d6e7db21b50c3aafc0c867c8d174b64d5478f29bd78ece430f6e55bf190a1ee847ed7312f3eb625ab569759ec5a43fc1e84439818c55821833e8ddda793e8167a82bc3c92e3723412e1a603f4360e4f2b2347e8039fd9ff53c02ba9a06da340ec191c1a826fe55a65c87b2863cff5e85a9fa7d4befb115a312bab1207caaf9848aeee0fd73e07b5aa2d858a90953fd3dfa8c52f1d64a742161d2d573abc6d2074701a13b5dc301a66b9ca9e28a38b1a4df96b2b29532500ff3de50489be58457cd90d2a03b05183481821f3adda1b87a82fbe587c9124a47bc3492d9b8083f9f2de2019a4ecb893babc743d54ca4b58b651861ee7ba220f410e10dfae20229d5febe5671a99501d5ecc15cf4133d2789dfce825df42babfc7b05ce782b41019799afa375909e0618d26eca8c95bad5d167464ff8f8541f331e6c0d77c91b65d76473f9b60988bd27f19a43e4c575d51f92a6723586d555c7e11c261d0edbabf8c36fb89bf2d32001849adb7538be9567c9d0e6c3529ab2cfe5595b8f8d1d28206162fea6f710c1fa0090fe87e960e5ce159fa453b78ff9546ec716018558a89deb26a28b26a04b27a6bc492a71925585415ec6fccafa9a1361f0b788a72da639276e9d78f7fffdf3f7aec1a32d1c488683102db31ad7d126b5f6253f9e698fddd4ed9aa8c86852e95e3cc3b344fe694f7984b4481f0a3ddd58cf7451ef51a235ea0fc9684cea495012600c9ee2d353fe895932b972c23b05911733d0aaf79ba41a4b3e7ce65a177024d8cec021eef3585238baeeeab2ff051471b2222d64292b16e0e9761e590f9e2fb90a0efa340cd1f2b4439bf916ba05725d12d5192dc22bf447167050b562bb014bfce93f66ffbfa3fe0ded225ef7c87536e06fe0efeba1a2578010a6d16a546945e05f15aeb3497517d8c4bed8da1b3eed576d90592501d2e25488bc1e0185246873889e5d74e4b411f1984229aeee051f10738536bd0304f29dafdd79bbc7167ad797c2e82ab188a46e94dcc509c23f9be9fbee0206f41c02762c89a12195ca08d8155a9d2f148a7eb98e2976a054001a6d196ccd44642bbc1052032e57bd6ca46a1ea36086c322e9f1a5e45b65925e1d2f30f37198a0e14e2b33fe462fbfb73ba2e11ed23a045cfe918ec88574cb6e6d2fcc56bad89834ffa41f1014a238460e68c529d891c37f5f04d48c3f01e024bc5f347ddec051f914c98e87d1ba753f\",\"salt\":\"d3d4d5d6d7d8d9da\",\"nonce\":\"dbdcdddedfe0e1e2e3e4e5e6\"}",
+		  "tor_proof_signature": null,
+		  "tor_sender_address": null,
+		  "version": "version2"
 		}
+	  }
+	}
+	# "#
+	# , true, 5, true, true, true, true, true);
+	#
+	# // Invalid params
+	# mwc_wallet_api::doctest_helper_json_rpc_owner_assert_response!(
+	# r#"
+	{
+		"jsonrpc": "2.0",
+		"method": "retrieve_payment_proof",
+		"params": {
+			"token": "d202964900000000d302964900000000d402964900000000d502964900000000"
+		},
+		"id": 1
+	}
+	# "#
+	# ,
+	# r#"
+	{
+	  "id": 1,
+	  "jsonrpc": "2.0",
+	  "result": {
+		 "Err": {
+			 "PaymentProofRetrieval": "Transaction ID or Slate UUID must be specified"
+		 }
 	  }
 	}
 	# "#
@@ -3028,10 +3758,9 @@ pub trait OwnerRpcV3 {
 	fn retrieve_payment_proof(
 		&self,
 		token: Token,
-		refresh_from_node: bool,
 		tx_id: Option<u32>,
 		tx_slate_id: Option<Uuid>,
-	) -> Result<PaymentProof, Error>;
+	) -> Result<TxProof, Error>;
 
 	/**
 	Networked version of [Owner::verify_payment_proof](struct.Owner.html#method.verify_payment_proof).
@@ -3044,21 +3773,19 @@ pub trait OwnerRpcV3 {
 		"params": {
 			"token": "d202964900000000d302964900000000d402964900000000d502964900000000",
 			"proof": {
-			  "amount": "2000000000",
-			  "excess": "08b3b8b83c622f630141a66c9cad96e19c78f745e4e2ddea85439f05d14a404640",
-			  "recipient_address": {
-				"domain": "",
-				"port": null,
-				"public_key": "xmgceW7Z2phenRwaBeKvTRZkPMJarwLFa8h5LW5bdHKucaKTeuE2"
-
-			  },
-			  "recipient_sig": "30440220050ccd7244a8e1bcad8724a26bef6e0bc3df85f09dfc41870635711627955c4c02202b3d3599a7371bcc685315876c54cdf956a8c990ce6526f6be8e50591bde3be2",
-			  "sender_address": {
-				"public_key": "xmgwbyjMEMBojnVadEkwVi1GyL1WPiVE5dziQf3TLedHdrVBPGw5",
-				"domain": "",
-				"port": null
-			  },
-			 "sender_sig": "3045022100945b57de1e8b9f7863c4f4c5698d5617ffa55748c80a8324729f98ce5ef86509022063f6bc511d80046f6f21c9476344ed8d948234cc32a0b022d720161798e09861"
+			  "address": "xmgceW7Z2phenRwaBeKvTRZkPMJarwLFa8h5LW5bdHKucaKTeuE2",
+			  "amount": 2000000000,
+			  "challenge": "",
+			  "fee": 70000,
+			  "inputs": [[9,135,120,206,34,67,250,52,229,135,108,140,183,246,219,187,214,165,100,156,21,97,151,58,128,122,104,17,148,28,18,54,60],[9,16,193,117,33,0,115,59,174,73,232,119,40,104,53,170,183,109,88,86,239,129,57,182,198,227,245,23,152,170,70,27,3]],
+			  "key": [178,214,169,41,51,242,104,31,198,94,249,72,242,14,219,56,98,255,165,45,172,150,214,162,224,22,108,170,88,110,184,180],
+			  "message": "09bbe0e251ebd77edd17c6407778e816112433a31eed6a740278d4471fcacaee97xmgwbyjMEMBojnVadEkwVi1GyL1WPiVE5dziQf3TLedHdrVBPGw52000000000",
+			  "outputs": [[9,137,213,46,23,205,7,178,37,46,67,23,165,226,249,47,116,234,213,78,155,170,173,75,18,215,102,193,65,246,38,218,211]],
+			  "signature": [68, 175, 196, 85, 201, 228, 112, 2, 167, 97, 186, 39, 196, 250, 146, 156, 239, 61, 35, 152, 24, 216, 221, 104, 120, 139, 149, 23, 146, 223, 16, 50, 100, 28, 62, 114, 68, 215, 49, 42, 65, 82, 234, 130, 184, 231, 76, 108, 88, 18, 94, 206, 33, 64, 54, 33, 150, 190, 112, 211, 94, 54, 161, 169],
+			  "slate_message": "{\"destination\":{\"public_key\":\"xmgwbyjMEMBojnVadEkwVi1GyL1WPiVE5dziQf3TLedHdrVBPGw5\",\"domain\":\"\",\"port\":null},\"encrypted_message\":\"2e14c3e33f4c7948811f706469d8081aec26e4fa002456a97ad4e98527ed1618dc7ba693697f8849ebd4576d2d73a55ec81aa0508750b34a804f54531c91f7c94f69dca0679471cb61520515d8b02993f8d1d27b0cb3aebb1bed5fb4e06753d14b40fbcd9d9d22391fdf83fa1a8bd471e15d83e9af83ae3dfd09715e7d7ac353dc4a66486279d6911d9490d9417be9dd6837ac85e603bc50e04b35047c8cc6f27eac6681f514f0dd654cb4d3d0c84eedfd54cbf7d23818fa63fd5736376135ec5c9e5f95c619def8acd9788cf786ea966ab816ea668aed15c5bc063a0a8780aa040c2d2f92e4849f5ff897200092d654f59a169572e886ee6dd60c9937d1b6742b5d893ed395fb794911334ded61339f3e07a85aab598b002d51db412dc16e99dedf57e050697356a907bff460bcf6bca41fb9ad4a29215fb2ce994457a92ac7f8d894036db723be0961d290b675dd11a8bf44596ecf65e7270a5c22271ece96c2ae22e1f65917867750ecb46a3855a6ebae2bb8731304abee14d1ee1595a81625f2350d27b389703114efec85915c7ba0ab7406695c205431bca9764d5378a55cce52ab027627a59509792625bee934453569d04a54a18f8d8f33a596b1e0b65fbf7cd166de7268cf3fda3227fa308665553b69b62b95031d5ca46ab3d536da09e90e21d82eb2921dcabf3ffc46ac68ec8c2b1c5e4119545c5b9ff956553f166e8580775e2e3c5646e880d4c41f43206de7e2d2ccb8145406f404681fadca647f9b5b62d76f5ff4375f7eed7033591f17317fef2198c7c6b708fbf4dd4da34e5b7bdef8309bb49dc568d7a3d5a6b1346661c1b3fe0aefdaa1657197eb5659c35587f3c732e59657eb5f1ae52e8c84972f945aaa32ad33a9a917257d661fb0efcf0d09e7000039d91886e1126b8cdddbcf021ed07ebb6f8b57a546efdc1b09830feed99f192171a299b064123f290088cd3fa187c9c847fb5b9f1bd84c3e2f7741a591bf7a889b9b75efd75749d5fd90865ee149abaabf7784d9dd19277ca45ff89ce6c2fd298158baf706b944b7d411e530d1f93d4ef640d43dbef3dd71192fc200beb191ad158c69729ace15a7e7cd0861033e1027edc7212cd50c5b494193f5e11f38cf522284ef48aa680f006d06afdafd5de6ccef6500b223e28fc891b72e089d09b33e7dda7409389ad3cbed2919e569242cb1714c538cc7a7bfc3a1fecef8888c2cf9eabc33f75da2202801364c8f99eef4a4accaa1b9be7bab31fd58b9db56e622bc21ddbc0bced3e2141ebbc72ef777e0901064c0d27b11cfd121d9703736109944e318ee9dded5a7c51d5c8cf46eb1f1fada2912d0e404c604ba74de974544e25b6435111083d9d3871e06d592527d51c043552d9074a5810d2ac0cc73af4239034eaec08f79190753dc020d6464916ec752d930283ad347615f95d5378362b33e8914cde7d0713939773ee39534c565261074df694e139749366fc10470fc23e326fbd58adbb2b4dc75bd2866969ade7b697627d6a3737458e6bf433cb147fc7dde57f965939253c79b7d6d6b9c52a1caf38a3241c1959fa1f85de60479285fa01a37de5a4dd9f88635cad41b7f346bb36999047a9f6e79936e153c700b3618f2bd881978671bccbc78551eede4dae28d648ed701466c528c56bb4f62cff5312c785addb218ccd7798742cdde2f2958fb7bb6ed8e7cd4a406ad8b933250abead39d6267c38f9fa8254805f262588c367e3f4e289245a9796e43c0c6b9243d37c1c7c150e7adb23c074489cf7c2e556871aacb5cc124184f9494412950b9e530158e574b62f91e5145841f4a0107ec2ea36e23dfaf36f4ce3bd88b73347a1cafc8965f6aa5feadea13159e60c800a9ef79eeb3ac5c35bb1102dc264117702facc37cd257a915c9819b98e548dfc8f0b9eba3565a27ed78afad4da7b7cf34207fcaea7797b84ec738c7a98bc7b94778c35f7f7054c3b2501eb9e01d9e0a6c78b0fed897129cca148eb95f2664c712adaa345486359fa09920e4965752137d5a01a2212a307f1771cb28e83b9dde774755fd6b1342ff193a52988a33dea7bb8134b8c8a312e09c74bd3523ea8ab97f091f8f472af1eaaf8dcced3360b9ce4dfe6c0ba9571e206f402b661c575ceaa1ae53c2100d4914df2fc501f0c1d91393ef34bbafd1c4547ef997f756b9161e9fb3332b29ab5f2ce82a7f077d1ef1da59d0a1f77b38daa150ee9bf3227a72b4bf20913d5f9003b312fabd9be7512033fdc5d43a70a655ad97a53bd56e9850d684ec9160508d397b185f55581f93d60c0c7f52cd08c4ded24707c103573e527c1e79925a53e3747a0263c5e4d81a49dec13f10b497e371f32875fa38d6e33f4fa240a66003db075420f822870f79f6512441a52966f1bdd3af0108c831ad1c02be00bedcbd39b55b0c9af843e64f905d86e4ad88a1e3f489ba18004fd77c08077295e6a00baf566e0bb48a7400778e9f2893cf3f4c052d128cdc94c6378e82603c5e2e0bf2dd00650e719961878ababaaf768c7f9dd54ee5d4697280a28aa3c59b70d89b8c6b1e78e535b6502229e25f014f4ab326a65f9afa8d393cf18f7ddca848b9d6272214139b736e32a130503c3c7a172f7a426174b1fdc1b3438c88fe90fcd1e423474da105cc4f4e373ca5e084d4535ea25f7fe3cf0a57c79a0a042f4df9f036f4c3263dbba92794b8f029d904864870f9ba4e5fd045a1661617d7fc3fe78e0c70f21588722e551fc4fc5fa04d2f05b203dbe626bdd42019e50b75b91ff94fdcbb943b127067a0876bb1c1be9578ca5e55d5b161c6b30e77452ca0096ada434d39534399ecdaa5597e6271268fb0f2b83fea8285f7abd9c3e212c7ca3dc8622beedb1de611a0de94d6066e0f9579dd736164982a3d743ffbe5d7d66c9f43f5c5cfddeaca141be180aa7c3317477c00c4cee654ab9a9f421deec909f6892cfe52577f1f919e30391546b4024e6c0b06cbeb98637eb666262d0df2346d032df2ed4f6928ba9423104f4894d0a22bd44f96b4de9e53fecf78bba347702b71ce2e080b04b3caebb76076aaa7b1d28fdad52fc0f06f736aa0fa334b35a816c8cd1629f7e035dfe9e8738087b408724ff4b2572011ee54ea3ff97dba5531a5a7fc3a3f4e9e4cfca3348dc929ff856036464f6e8aa7a10f0e744a435d501cdaf41a2e0a16f8c396ba5d15b576be1478cc90a8718f1fd435e556e4b4b6f86cfae2aa4536a38f2dd4bd6cdfc2c6d171e9b53e7c41ce190e912402415b69f72f64be33a69a6c163e00012c1c035c3a3083742036047b606d114e8ab844c02c697a97b09283d1fd7540d85f6b09b14a34f985a7f8cd3b70fc3ea38d2faf958f4d3c7698261a37ba1db3387f235bf1a7a39098a36e2c6666b76041a9006af750ed9dd0677e2b9df00d4148bd2f1818c0b125bc934892bbb29c931ab2af37d4f3fdcffab631e965be93f3bada4d9ed30cef1e0feb99739c35fe69a0041db29fb35f324dc363c76d0d2b2a6ba9f219f1d1b7ade03f01804656df86caa936b2895b6e988afc5c7f51b76f7888f1b3c7b00617abb3f2185a5c8a38d273f62e35e9767f7705573ce778d0b6d3184bd8628f0fd906ae9f55859fbb577a29940790c5375aa2a236bbea90e59a7762b06b0d8bf8fcbd989d35481617d70a9b94e5db9daf5e68591cf19252fe0184369cf3b294329aea728f71f6e0f0baaf1521239bfda24396da109a83581c48b005960fe335a7ff9f00544f50b0151cfe586bb954134b254288e0b024a108909a7a7b4c31c442bf43fb42ea643a9b3bc84b5deaf6bab5a0d9a4fd03a566fe917a770c2a3e0fdcb50a913e2682207b28db789f3f56f1a27ad1aea4dfcfeeeb9057721f4855ab80c6e8997530b607dbc11a873c23dc534464a5641e494dc37dc9e6e2b30f053c0419a6d323105de2da807aa41e4829b6e9c897d20eccb80d90419e6ae13ceff6974c986a590c6cd7ab5a19f661f86cf65ea473ef774a4aa72c4875fa8e4e45e7d70a1d062b71c373a33fa65ca95940d88b758e8c1a007d64cf539940d4d2f0785097c72c576611a30af70d0bf3eeaf22a31b5033d767573f0c7e3b3299ab9b7cb944798f9727a47ee7f27d20b52468cf4172ec7fa77c8aa3c415b5e319619f726d58bc8041498664b4435d07b95cf0641541d35a24669802bdb9615fcdf9ac92e6fc808d2917265e64facc8561d01e56739e0b7dadeeae8b1b918ac05f0a3068c24cdbf716ce860ddc40136c8aebdffcab943230fd853fef269477673192939d3ef1e3792a91b3598f4d10fbd37f5a92effa9c44916fd43fad768f22b8c4e6fa93500b88949292ecfe848938478dd19f3d610599033b267a563fb7279080bbc92e092c72867f806bf86edc901b3fc8c203c46fe516f493527eb08c6fc5153811b25aa27b57a32f1fb5933c84d28bdf3a847151051e8eb38f775a51247ff27ac532eaf41a001c0af37f242cb26186846268855975b8e0566ec8aae7545077096792feeed03db23b1c1057870769a250205ceecc737a5a8f2ef014ccc4dae9c8a35a0f81be3c00119f72e61138ef19072d1cd7e9a713fdf4d8f75c96b591cfddc0bb13515d23d5a1c6a45bf6693faaa5870c1e15951f7de5ee07db4de4c22c9ca10660d9c55a8786fc0a5c143e07b2e5cea1ecb20dd8f01779d2d7ea66e4c3601fabe2a818e51dbcd5677ec7b7f898037fb6ecc35a7cb7ec4aeeb4aba462eece7ba995266ddd995d3fd1953ac66bc0f70abc846608153e55ca50ea44d1182ac7ff31f44a9da46321f033e21f623195c66fc288b4f786cedc43efcd6af6aa912de3d4d3a9ce44ae8f35a745b739cd7469be4f9e5cf188ed4bca89b0994d67bc2118bca91686fc0638cae1b1d2e93ed97ec603c9293c015cfc4e51988cbe511ba090111c600355a9f4a39e1e419fa186f733f6531470b2ad38f79d104acdbc930f2a4c2c1cf7736c443fc277387a6f0a75cec35eb7cea5dd930b5789e1912f07faab45341e83cb68f8caca1651c00212221938f461bbfc5b6ee5b2bbab368965352677f31cfd4033941d2f47705a5d8b07b70a3da15fda8d65fc0b8996cf5c998d1c12720a81059b4c57c6d9d48a835896c815413b7f9564e0fce38d07dbeb742d822c0f4011d58796e6b7a752098723b80ac08bdc36db326718b87ba6da3ce050d7b35d826654ce8c52fda834136015d148d73ff78743107511e27459024a5d056efd7210bf0079cfd53836276d41a8f8727d3f9873d387384072fa711689fe9b29b2586c4f61f4de5c8ffd65e9c1a63bf039ea8aeebbf3149e73c1ab2ac5505f5b019af9d9859f3b832a50e8b43109c33904a8b6f85355ba56e8c3faf416148357c94b8893fe3aea15e10b80df0269ce97c729516fa5c29410dd1bf4f96617ae72ccc0c5f4e6b8a9011a46c1521bf1116073006430b49c53589a65eda0508b46683c5c88adb267d04e1864aa54daea4775751c4900ed46e548bd59269cac179fca9ecad75bcdf0b940ce4bc301ee8b4b44c3061798bf936aebfeed19c66babb9f8f15dd1f09ce45985271b0b44b8fdedc41f93189a5c2dacd2f026ed00861500a8266aba5b1e862d9a84be48a4038cdb48be228d194f06b9c07b96ec00ea181ab8884d36dff15187d8cbd39f376e0c261df365f1598ed238df34f8c3b6e9f0991d0d91baad8442870b75f9c8d6e7db21b50c3aafc0c867c8d174b64d5478f29bd78ece430f6e55bf190a1ee847ed7312f3eb625ab569759ec5f43ecfbf163ed0d903de1e35edd088213c8a64ab29c49e2e6277132b4a613f4037e1fbe5607e8139f9c8a16952bfc80f8b345297979bfe28fa01f65b8bb7833cff5e85a9fa7d4befb115a312bab1207caaf9848aeee0fd73e07b5aa2d858a90953fd3dfa8c52f1d64a742161d2d573abc6d2074701a13b5dc301a66b9ca9e28a38b1a4df96b2b2c537565ca383024490e5805fca97d4a66b564a6080d41f6581a3bb2b82f2b2d19d134d47ef62c4dbe3056c922ae75a994ec4d83ea3c14c8319a8b2da3c4c3aec7ba220f410e10dfae20229d5febe5671a99501d5ecc15cf4133d2789dfce825df42babfc7b05ce782b41019799afa375909e0618d26eca8c95bad5d167464ff8f8541f331e6c0d77c91b65d76473f9b60988bd27f19a43e4c575d51f92a6723586d555c7e11c261d0edbabf8c36fb89bf2d32001849adb7538be9567c9d0e6c3529ab2cfe5595b8f8d1d28206162fea6f710c1fa0090fe87e960e5ce159fa453b78ff80569914f07d055f0ceba2ef0de76f34875f6ee1e2b20930387195dc6fec5f0cb4735a7ec84a779f038736fc679f0abf1f3a1f9c6a42a131bd18f132de24d81d126b5f6253f9e698fddd4ed9aa8c86852e95e3cc3b344fe694f7984b4481f0a3ddd58cf7451ef51a235ea0fc9684cea495012600c9ee2d353fe895932b972c23b05911733d0aaf79ba41a4b3e7ce65a177024d8cec021eef3585238baeeeab2ff051471b2222d64292b16e0e9761e590f9e2fb90a0efa340cd1f2b4439bf916ba05725d12d5192dc22bf447167050b562bb014bfce93f66ffbfa3fe0ded225ef7c87536e06fe0efeba1a2578010a6d16a546945e05f15aeb3497517d8c4bed8da1b3eed576d90592501d2e25488bc1e0185246873889e5d74e4b411f1984229aeee051f10738536bd5355f29af8de2eb5921b2ed0c2c3b12cbe8ef73f958990049367c6baa1e80254a24c012626d4f52dc596548546039d221dd176ea8a2b7cf70204493e496ccd44642bbe1000552f56ec6fa06e1cf235d3c17beda3a9e30b339f0f462566f67c99a0e61f7166fc107debe73da6b01dd0695359f49edd9c80729a68617bc706bed99c68ffa44e96a4875c8dbf189023b9dcd77696c2d6\",\"salt\":\"d3d4d5d6d7d8d9da\",\"nonce\":\"dbdcdddedfe0e1e2e3e4e5e6\"}",
+			  "tor_proof_signature": null,
+			  "tor_sender_address": null,
+			  "version": "version2"
 			}
 		},
 		"id": 1
@@ -3070,10 +3797,16 @@ pub trait OwnerRpcV3 {
 		"id": 1,
 		"jsonrpc": "2.0",
 		"result": {
-			"Ok": [
-				true,
-				false
-			]
+			"Ok": {
+			  "amount": 2000000000,
+			  "kernel": "09bbe0e251ebd77edd17c6407778e816112433a31eed6a740278d4471fcacaee97",
+			  "outputs": [
+				"082967b3fe580cd110355010ef45450314fb067720db01b0e6873bb083d76708c9"
+			  ],
+			  "reciever_address": "xmgceW7Z2phenRwaBeKvTRZkPMJarwLFa8h5LW5bdHKucaKTeuE2",
+			  "sender_address": "xmgwbyjMEMBojnVadEkwVi1GyL1WPiVE5dziQf3TLedHdrVBPGw5",
+			  "slate": "{\"version_info\":{\"version\":3,\"orig_version\":3,\"block_header_version\":2},\"num_participants\":2,\"id\":\"0436430c-2b02-624c-2032-570501212b00\",\"tx\":{\"offset\":\"d202964900000000d302964900000000d402964900000000d502964900000000\",\"body\":{\"inputs\":[{\"features\":\"Coinbase\",\"commit\":\"098778ce2243fa34e5876c8cb7f6dbbbd6a5649c1561973a807a6811941c12363c\"},{\"features\":\"Coinbase\",\"commit\":\"0910c1752100733bae49e877286835aab76d5856ef8139b6c6e3f51798aa461b03\"}],\"outputs\":[{\"features\":\"Plain\",\"commit\":\"082967b3fe580cd110355010ef45450314fb067720db01b0e6873bb083d76708c9\",\"proof\":\"828bb24121aa0332c872062a42a8333c3ef81f8ae37d24053d953217368b3cada90410a50509a0b9fcbb5aded41397fc00ca1ff5acdac20d48afb0a3281d21e7026d32fdc6c5157461a35f98a809ffa09187c1e170ea24652ad213b7e4c9878654ac3dd9a8915eaf742db53182fcb42d2d341fbdfe8bd31bd001f4ff2c1ca9f9b1531da29137214f211edb7a5eb8f494cb8945f8527dd25bf7e698515043db4249540720008a708db5342230d05b069c094688ccb7c07d4a4a2293ea76cf999c555dc0ddc757891c360db1901bbb4dc20cae997f875f8de482d8160e05d60f9b0135e0fc313d8f953db78f1ea252449dd81cfa22dd895512ed39d566f0924542b543d25fc9fc7a819d228f3b0ee5e381f088f54893e86437dafc49dd923b3e6dff956ca843f951910379531fac9bb5fd01a182dd32a4c597f92da3c01af37cb9b0ec984500884438e74e54d7e76fa1ae7241d5050b13376310b24761634a6f6eb7cf000082f50ed7c1899d7918023d4f877586f964932a7af72e7a4984ddecfdd1921a2e1b80b00d6bd2e64a3f4cb6915a27a8d17a69d163cf45220a13fcddd15dc2bb91ae4f1b6a67224ab3b23e8d7d785df178ec78a84cf42cea086426f563822c8a4271a0b89bb21f84b643dbf1de21b6395039d673a376492767199fa36ccd9a13628ce61695424091acc16059450d59bc59fa7879e7306f5727217211b0264a6a560f886d520e41406ef45b1668805b88d246c5b2ca5a1762042c85be34fcd420ac3843f32236d079b4bd57d6b8d8013d9d18f8efb55e8e443cd9e1af9b144e7a56c8c6be0138af3b4a6c99bee9109bed2bce2e5145e736b125a2ec19aaf3fff713f6897fdd4158ce2ab04706b062ca2847bf70259c0fc4b0d390dc7fdaf0362047f775a912bd22da9d40f04d9790bcd5ece4b36b74c6c340b48c2926b916e8a9\"},{\"features\":\"Plain\",\"commit\":\"0989d52e17cd07b2252e4317a5e2f92f74ead54e9baaad4b12d766c141f626dad3\",\"proof\":\"6f9368ccc85c67cbe63c343816667d60dd756619f6c7a531c6086183c74be557974e535d82f3a59bacc2bba17393266bee8e2853d2b6522b1320900e55ec4eaa06d9c3da0242fbf3269af9b7988e3004dc6dfefcede0405d7c8fd43e1b7312d2c36a71bcfe3ce478b1f364d7cbb077cb990115e0d24b3873c3d7c3eb7111ce2a37b595edd2b44990dc96c4a56feb1bb9f598335d95e35d3025ca8282e340f3795a7a07b90329b5f5563fa48fe666827c140f5f8031e8d251e5ab0dff1c28437ed4013a39c7c61e34fbb34830e48ff2362443c2350bbe2fdc75f17f67a0285dd886041832957c0e62926bed15aeb2736387b3f89a15a624133eff824f5ad6c6a6680daabfb796760cada8bf9f91d1dbacfc2404c96cddd01860eb2572d64955d476ed976ae56c34fb2ada8f0e39086c772e951c0008d8c2e354681e69184106bc2d48680767b8b0ffb8ff3fe9e1b12f359a313678cc87413cc04b389eecd8ce52ed0702c48b39cde55a883298eed487ea7d747d7f638ea65fd31f4b38dd611d4e60d5e790425f8bc09f3b26b845a37c4525d166a7af7aa0f32590dc843362a783f937033f0be33337367328ce7b9ad7a06ac1c752019d761c8e34e3668cfa75dfdb0a4508eb594ac022f15a40a8722d6c7a6ccd13b6d1f37fe8a173b27cc4918c88b58a8604004624ce32100ae5784fd67d68dce8e42bf9826d1d1f7335b5e972536973c358ba12c80efc5798a6276d813a47e9f3d1e4a84fbf4acc1f26d916babd632077cd1df97e23fbf03b82621f8a0fc461e7b2df4299f987bb87fcfab202c80b79d3c0f572d3cd2bc9afde75e609522fe10bb7a33d2d9b6402a425becfc336a99b74c7c0f3a34f894a76f6ac246e72e74ff9acd06c6ab703d4f183b49143e7748652493396db021a3b3d7926196ec3fa55006697f0a025471eeb4e97fc5f854fb4\"}],\"kernels\":[{\"features\":\"Plain\",\"fee\":\"70000\",\"lock_height\":\"0\",\"excess\":\"09bbe0e251ebd77edd17c6407778e816112433a31eed6a740278d4471fcacaee97\",\"excess_sig\":\"66074d25a751c4743342c90ad8ead9454daa00d9b9aed29bca321036d16c4b4de77bdeeda144e7214d2dc10587b6bbda63a729d913adafe6141d9e8604c31480\"}]}},\"amount\":\"2000000000\",\"fee\":\"70000\",\"height\":\"5\",\"lock_height\":\"0\",\"ttl_cutoff_height\":null,\"coin_type\":\"mwc\",\"network_type\":\"automatedtests\",\"participant_data\":[{\"id\":\"0\",\"public_blind_excess\":\"0321d743d91cdd8b126cadb76b1b7c6b6073385be37625fea2a8a891354672fc41\",\"public_nonce\":\"031b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f\",\"part_sig\":\"8f07ddd5e9f5179cff19486034181ed76505baaad53e5d994064127b56c5841b2a583da5028b12519136554f860b1c773d0160fd15f6f62687cd7b8d852e1831\",\"message\":null,\"message_sig\":null},{\"id\":\"1\",\"public_blind_excess\":\"0256ebbe7886197266fbd2d039ec1cb8b551655bf58508dcb5c6a0179e640bafcd\",\"public_nonce\":\"031b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f\",\"part_sig\":\"8f07ddd5e9f5179cff19486034181ed76505baaad53e5d994064127b56c5841bbd23a1489fb9d4d0bbf66bb600ab9f6326a6c9dbfdb6b8bf8d4f22f97e94fc4e\",\"message\":null,\"message_sig\":null}],\"payment_proof\":{\"sender_address\":\"xmgwbyjMEMBojnVadEkwVi1GyL1WPiVE5dziQf3TLedHdrVBPGw5\",\"receiver_address\":\"xmgceW7Z2phenRwaBeKvTRZkPMJarwLFa8h5LW5bdHKucaKTeuE2\",\"receiver_signature\":\"3044022044afc455c9e47002a761ba27c4fa929cef3d239818d8dd68788b951792df10320220641c3e7244d7312a4152ea82b8e74c6c58125ece2140362196be70d35e36a1a9\"}}"
+			}
 		}
 	}
 	# "#
@@ -3088,21 +3821,20 @@ pub trait OwnerRpcV3 {
 		"params": {
 			"token": "d202964900000000d302964900000000d402964900000000d502964900000000",
 			"proof": {
-				  "amount": "2000000000",
-				  "excess": "09eac5f5872fa5e08e0c29fd900f1b8f77ff3ad1d0d1c46aeb202cbf92363fe0af",
-				  "recipient_address": {
-					"public_key": "xmgceW7Z2phenRwaBeKvTRZkPMJarwLFa8h5LW5bdHKucaKTeuE2",
-					"domain": "",
-					"port": null
-				  },
-				  "recipient_sig": "304402204417c3b64709c7e38197103b6979dacee4e41c3ee44d89ea75191f553e2bbcc2022044c52df100fffd080c95575c92329b6ddbd0c77545e31ee439112655918fe0ee",
-				  "sender_address": {
-					"public_key": "xmgwbyjMEMBojnVadEkwVi1GyL1WPiVE5dziQf3TLedHdrVBPGw5",
-					"domain": "",
-					"port": null
-				  },
-				  "sender_sig": "3044022001d10e4e1fd303748120a45cfcdedcd8b1abc1ffe8ff59d35ddb2ec5b7c2e1a902207dab490bd26d16784933724c559e5a1e4dc56a6c0941f4dd70a22b0c4cfbcc40"
-				}
+			  "address": "xmgceW7Z2phenRwaBeKvTRZkPMJarwLFa8h5LW5bdHKucaKTeuE2",
+			  "amount": 2000000000,
+			  "challenge": "",
+			  "fee": 70000,
+			  "inputs": [[9, 135, 120, 206, 34, 67, 250, 52, 229, 135, 108, 140, 183, 246, 219, 187, 214, 165, 100, 156, 21, 97, 151, 58, 128, 122, 104, 17, 148, 28, 18, 54, 60], [9, 16, 193, 117, 33, 0, 115, 59, 174, 73, 232, 119, 40, 104, 53, 170, 183, 109, 88, 86, 239, 129, 57, 182, 198, 227, 245, 23, 152, 170, 70, 27, 3]],
+			  "key": [178, 214, 169, 41, 51, 242, 104, 31, 198, 94, 249, 72, 242, 14, 219, 56, 98, 255, 165, 45, 172, 150, 214, 162, 224, 22, 108, 170, 88, 110, 184, 180],
+			  "message": "09eac5f5872fa5e08e0c29fd900f1b8f77ff3ad1d0d1c46aeb202cbf92363fe0afxmgwbyjMEMBojnVadEkwVi1GyL1WPiVE5dziQf3TLedHdrVBPGw52000000000",
+			  "outputs": [[9, 137, 213, 46, 23, 205, 7, 178, 37, 46, 67, 23, 165, 226, 249, 47, 116, 234, 213, 78, 155, 170, 173, 75, 18, 215, 102, 193, 65, 246, 38, 218, 211]],
+			  "signature": [68, 23, 195, 182, 71, 9, 199, 227, 129, 151, 16, 59, 105, 121, 218, 206, 228, 228, 28, 62, 228, 77, 137, 234, 117, 25, 31, 85, 62, 43, 188, 194, 68, 197, 45, 241, 0, 255, 253, 8, 12, 149, 87, 92, 146, 50, 155, 109, 219, 208, 199, 117, 69, 227, 30, 228, 57, 17, 38, 85, 145, 143, 224, 238],
+			  "slate_message": "{\"destination\":{\"public_key\":\"xmgwbyjMEMBojnVadEkwVi1GyL1WPiVE5dziQf3TLedHdrVBPGw5\",\"domain\":\"\",\"port\":null},\"encrypted_message\":\"2e14c3e33f4c7948811f706469d8081aec26e4fa002456a97ad4e98527ed1618dc7ba693697f8849ebd4576d2d73a55ec81aa0508750b34a804f54531c91f7c94f69dca0679471cb61520515d8b02993f8d1d27b0cb3aebb1bed5fb4e06753d14b40fbcd9d9d22391fdf83fa1a8bd471e15d83e9af83ae3dfd09715e7d7ac353dc4a66486279d7911d9490d9417be9dd6837ac85e603bc50e01c31072d8d96f326fa33d2f647a6da314de3db80c240bca25dcaf5866d1af936f85536343c62e854cd0c93974adcfdff8e298cf38de9c462e940e333d9bb1197bc063a0a8780aa040c2d2f92e4849f5ff897200092d654f59a169572e886ee6dd60c9937d1b6742b5d893ed395fb794911334ded61339f3e07a85aab598b002d51db412dc16e99dedf57e050697356a907bff460bcf6bca41fb9ad4a29215fb2ce994457a92ac7f8d894036db723be0961d290b675dd11a8bf44596ecf65e7270a5c22271ece96c2ae22e1f65917867750ecb46a3855a6ebae2bb8731304abee14d1ee1595a81625f2350d27b389703114efec85915c7ba0ab7406695c205431bca9764d5378a55cce52ab027627a59509792625bee934453569d04a54a18f8d8f33a596b1e0b65fbf7cd166de7268cf3fda3227fa308665553b69b62b95031d5ca46ab3d536da09e90e21d82eb2921dcabf3ffc46ac68ec8c2b1c5e4119545c5b9ff956553f166e8580775e2e3c5646e880d4c41f43206de7e2d2ccb8145406f404681fadca647f9b5b62d76f5ff4375f7eed7033591f17317fef2198c7c6b708fbf4dd4da34e5b7bdef8309bb49dc568d7a3d5a6b1346661c1b3fe0aefdaa1657197eb5659c35587f3c732e59657eb5f1ae52e8c84972f945aaa32ad33a9a917257d661fb0efcf0d09e7000039d91886e1126b8cdddbcf021ed07ebb6f8b57a546efdc1b09830feed99f192171a299b064123f290088cd3fa187c9c847fb5b9f1bd84c3e2f7741a591bf7a889b9b75efd75749d5fd90865ee149abaabf7784d9dd19277ca45ff89ce6c2fd298158baf706b944b7d411e530d1f93d4ef640d43dbef3dd71192fc200beb191ad158c69729ace15a7e7cd0861033e1027edc7212cd50c5b494193f5e11f38cf522284ef48aa680f006d06afdafd5de6ccef6500b223e28fc891b72e089d09b33e7dda7409389ad3cbed2919e569242cb1714c538cc7a7bfc3a1fecef8888c2cf9eabc33f75da2202801364c8f99eef4a4accaa1b9be7bab31fd58b9db56e622bc21ddbc0bced3e2141ebbc72ef777e0901064c0d27b11cfd121d9703736109944e318ee9dded5a7c51d5c8cf46eb1f1fada2912d0e404c604ba74de974544e25b6435111083d9d3871e06d592527d51c043552d9074a5810d2ac0cc73af4239034eaec08f79190753dc020d6464916ec752d930283ad347615f95d5378362b33e8914cde7d0713939773ee39534c565261074df694e139749366fc10470fc23e326fbd58adbb2b4dc75bd2866969ade7b697627d6a3737458e6bf433cb147fc7dde57f965939253c79b7d6d6b9c52a1caf38a3241c1959fa1f85de60479285fa01a37de5a4dd9f88635cad41b7f346bb36999047a9f6e79936e153c700b3618f2bd881978671bccbc78551eede4dae28d648ed701466c528c56bb4f62cff5312c785addb218ccd7798742cdde2f2958fb7bb6ed8e7cd4a406ad8b933250abead39d6267c38f9fa8254805f262588c367e3f4e289245a9796e43c0c6b9243d37c1c7c150e7adb23c074489cf7c2e556871aacb5cc124184f9494412950b9e530158e574b62f91e5145841f4a0107ec2ea36e23dfaf36f4ce3bd88b73347a1cafc8965f6aa5feadea13159e60c800a9ef79eeb3ac5c35bb1102dc264117702facc37cd257a915c9819b98e548dfc8f0b9eba3565a27ed78afad4da7b7cf34207fcaea7797b84ec738c7a98bc7b94778c35f7f7054c3b2501eb9e01d9e0a6c78b0fed897129cca148eb95f2664c712adaa345486359fa09920e4965752137d5a01a2212a307f1771cb28e83b9dde774755fd6b1342ff193a52988a33dea7bb8134b8c8a312e09c74bd3523ea8ab97f091f8f472af1eaaf8dcced3360b9ce4dfe6c0ba9571e206f402b661c575ceaa1ae53c2100d4914df2fc501f0c1d91393ef34bbafd1c4547ef997f756b9161e9fb3332b29ab5f2ce82a7f077d1ef1da59d0a1f77b38daa150ee9bf3227a72b4bf20913d5f9003b312fabd9be7512033fdc5d43a70a655ad97a53bd56e9850d684ec9160508d397b185f55581f93d60c0c7f52cd08c4ded24707c103573e527c1e79925a53e3747a0263c5e4d81a49dec13f10b497e371f32875fa38d6e33f4fa240a66003db075420f822870f79f6512441a52966f1bdd3af0108c831ad1c02be00bedcbd39b55b0c9af843e64f905d86e4ad88a1e3f489ba18004fd77c08077295e6a00baf566e0bb48a7400778e9f2893cf3f4c052d128cdc94c6378e82603c5e2e0bf2dd00650e719961878ababaaf768c7f9dd54ee5d4697280a28aa3c59b70d89b8c6b1e78e535b6502229e25f014f4ab326a65f9afa8d393cf18f7ddca848b9d6272214139b736e32a130503c3c7a172f7a426174b1fdc1b3438c88fe90fcd1e423474da105cc4f4e373ca5e084d4535ea25f7fe3cf0a57c79a0a042f4df9f036f4c3263dbba92794b8f029d904864870f9ba4e5fd045a1661617d7fc3fe78e0c70f21588722e551fc4fc5fa04d2f05b203dbe626bdd42019e50b75b91ff94fdcbb943b127067a0876bb1c1be9578ca5e55d5b161c6b30e77452ca0096ada434d39534399ecdaa5597e6271268fb0f2b83fea8285f7abd9c3e212c7ca3dc8622beedb1de611a0de94d6066e0f9579dd736164982a3d743ffbe5d7d66c9f43f5c5cfddeaca141be180aa7c3317477c00c4cee654ab9a9f421deec909f6892cfe52577f1f919e30391546b4024e6c0b06cbeb98637eb666262d0df2346d032df2ed4f6928ba9423104f4894d0a22bd44f96b4de9e53fecf78bba347702b71ce2e080b04b3caebb76076aaa7b1d28fdad52fc0f06f736aa0fa334b35a816c8cd1629f7e035dfe9e8738087b408724ff4b2572011ee54ea3ff97dba5531a5a7fc3a3f4e9e4cfca3348dc929ff856036464f6e8aa7a10f0e744a435d501cdaf41a2e0a16f8c396ba5d15b576be1478cc90a8718f1fd435e556e4b4b6f86cfae2aa4536a38f2dd4bd6cdfc2c6d171e9b53e7c41ce190e912402415b69f72f64be33a69a6c163e00012c1c035c3a3083742036047b606d114e8ab844c02c697a97b09283d1fd7540d85f6b09b14a34f985a7f8cd3b70fc3ea38d2faf958f4d3c7698261a37ba1db3387f235bf1a7a39098a36e2c6666b76041a9006af750ed9dd0677e2b9df00d4148bd2f1818c0b125bc934892bbb29c931ab2af37d4f3fdcffab631e965be93f3bada4d9ed30cef1e0feb99739c35fe69a0041db29fb35f324dc363c76d0d2b2a6ba9f219f1d1b7ade03f01804656df86caa936b2895b6e988afc5c7f51b76f7888f1b3c7b00617abb3f2185a5c8a38d273f62e35e9767f7705573ce778d0b6d3184bd8628f0fd906ae9f55859fbb577a29940790c5375aa2a236bbea90e59a7762b06b0d8bf8fcbd989d35481617d70a9b94e5db9daf5e68591cf19252fe0184369cf3b294329aea728f71f6e0f0baaf1521239bfda24396da109a83581c48b005960fe335a7ff9f00544f50b0151cfe586bb954134b254288e0b024a108909a7a7b4c31c442bf43fb42ea643a9b3bc84b5deaf6bab5a0d9a4fd03a566fe917a770c2a3e0fdcb50a913e2682207b28db789f3f56f1a27ad1aea4dfcfeeeb9057721f4855ab80c6e8997530b607dbc11a873c23dc534464a5641e494dc37dc9e6e2b30f053c0419a6d323105de2da807aa41e4829b6e9c897d20eccb80d90419e6ae13ceff6974c986a590c6cd7ab5a19f661f86cf65ea473ef774a4aa72c4875fa8e4e45e7d70a1d062b71c373a33fa65ca95940d88b758e8c1a007d64cf539940d4d2f0785097c72c576611a30af70d0bf3eeaf22a31b5033d767573f0c7e3b3299ab9b7cb944798f9727a47ee7f27d20b52468cf4172ec7fa77c8aa3c415b5e319619f726d58bc8041498664b4435d07b95cf0641541d35a24669802bdb9615fcdf9ac92e6fc808d2917265e64facc8561d01e56739e0b7dadeeae8b1b918ac05f0a3068c24cdbf716ce860ddc40136c8aebdffcab943230fd853fef269477673192939d3ef1e3792a91b3598f4d10fbd37f5a92effa9c44916fd43fad768f22b8c4e6fa93500b88949292ecfe848938478dd19f3d610599033b267a563fb7279080bbc92e092c72867f806bf86edc901b3fc8c203c46fe516f493527eb08c6fc5153811b25aa27b57a32f1fb5933c84d28bdf3a847151051e8eb38f775a51247ff27ac532eaf41a001c0af37f242cb26186846268855975b8e0566ec8aae7545077096792feeed03db23b1c1057870769a250205ceecc737a5a8f2ef014ccc4dae9c8a35a0f81be3c00119f72e61138ef19072d1cd7e9a713fdf4d8f75c96b591cfddc0bb13515d23d5a1c6a45bf6693faaa5870c1e15951f7de5ee07db4de4c22c9ca10660d9c55a8786fc0a5c143e07b2e5cea1ecb20dd8f01779d2d7ea66e4c3601fabe2a818e51dbcd5677ec7b7f898037fb6ecc35a7cb7ec4aeeb4aba462eece7ba995266ddd995d3fd1953ac66bc0f70abc846608153e55ca50ea44d1182ac7ff31f44a9da46321f033e21f623195c66fc288b4f786cedc43efcd6af6aa912de3d4d3a9ce44ae8f35a745b739cd7469be4f9e5cf188ed4bca89b09e4e61b9221fb1af4182f9046a9fbdb0d3bd6fd62c920dce2e625506f51e579ed8ec5149a5924449615600fcf5f6cb4e4497f7d1a162fe074427e2aa38a2c5414acdbc930f2a4c2c1cf7736c443fc277387a6f0a75cec35eb7cea5dd930b5789e1912f07faab45341e83cb68f8caca1651c00212221938f461bbfc5b6ee5b2bbab368965352677f31cfd4033941d2f4774585cda51e50b6af0588c8830ad088192935bce8d4f407e0b815fc81d07968e8689805d97c3154d387ccc32e5a2b3dd008bed2924d42100431182d092e5bdaf52098723b80ac08bdc36db326718b87ba6da3ce050d7b35d826654ce8c52fda834136015d148d73ff78743107511e27459024a5d056efd7210bf0079cfd53836276d41a8f8727d3f9873d387384072fa711689fe9b29b2586c4f61f4de5c8ffd65e9c1a63bf039ea8aeebbf3149e73c1ab2ac5505f5b019af9d9859f3b832a50e8b43109c33904a8b6f85355ba56e8c3faf416148357c94b8893fe3aea15e10b80df0269ce97c729516fa5c29410dd1bf4f96617ae72ccc0c5f4e6b8a9011a46c1521bf1116073006430b5cb5a05ce32bbf05d831c6d3b558fa5e23387164462fc0081be162477481205be12e24be608779dad16cac89fcd8208c6a3e411c614c650bd8d4a41c5594dc9ed936aebfeed19c66babb9f8f15dd1f09ce45985271b0b44b8fdedc41f93189a5c2dacd2f026ed00861500a8266aba5b1e862d9a84be48a4038cdb48be228d194f06b9c07b96ec00ea181ab8884d36dff15187d8cbd39f376e0c261df365f1598ed238df34f8c3b6e9f0991d0d91baad8442870b75f9c8d6e7db21b50c3aafc0c867c8d174b64d5478f29bd78ece430f6e55bf190a1ee847ed7312f3eb625ab569759ec5a43fc1e84439818c55821833e8ddda793e8167a82bc3c92e3723412e1a603f4360e4f2b2347e8039fd9ff53c02ba9a06da340ec191c1a826fe55a65c87b2863cff5e85a9fa7d4befb115a312bab1207caaf9848aeee0fd73e07b5aa2d858a90953fd3dfa8c52f1d64a742161d2d573abc6d2074701a13b5dc301a66b9ca9e28a38b1a4df96b2b29532500ff3de50489be58457cd90d2a03b05183481821f3adda1b87a82fbe587c9124a47bc3492d9b8083f9f2de2019a4ecb893babc743d54ca4b58b651861ee7ba220f410e10dfae20229d5febe5671a99501d5ecc15cf4133d2789dfce825df42babfc7b05ce782b41019799afa375909e0618d26eca8c95bad5d167464ff8f8541f331e6c0d77c91b65d76473f9b60988bd27f19a43e4c575d51f92a6723586d555c7e11c261d0edbabf8c36fb89bf2d32001849adb7538be9567c9d0e6c3529ab2cfe5595b8f8d1d28206162fea6f710c1fa0090fe87e960e5ce159fa453b78ff9546ec716018558a89deb26a28b26a04b27a6bc492a71925585415ec6fccafa9a1361f0b788a72da639276e9d78f7fffdf3f7aec1a32d1c488683102db31ad7d126b5f6253f9e698fddd4ed9aa8c86852e95e3cc3b344fe694f7984b4481f0a3ddd58cf7451ef51a235ea0fc9684cea495012600c9ee2d353fe895932b972c23b05911733d0aaf79ba41a4b3e7ce65a177024d8cec021eef3585238baeeeab2ff051471b2222d64292b16e0e9761e590f9e2fb90a0efa340cd1f2b4439bf916ba05725d12d5192dc22bf447167050b562bb014bfce93f66ffbfa3fe0ded225ef7c87536e06fe0efeba1a2578010a6d16a546945e05f15aeb3497517d8c4bed8da1b3eed576d90592501d2e25488bc1e0185246873889e5d74e4b411f1984229aeee051f10738536bd0304f29dafdd79bbc7167ad797c2e82ab188a46e94dcc509c23f9be9fbee0206f41c02762c89a12195ca08d8155a9d2f148a7eb98e2976a054001a6d196ccd44642bbc1052032e57bd6ca46a1ea36086c322e9f1a5e45b65925e1d2f30f37198a0e14e2b33fe462fbfb73ba2e11ed23a045cfe918ec88574cb6e6d2fcc56bad89834ffa41f1014a238460e68c529d891c37f5f04d48c3f01e024bc5f347ddec051f914c98e87d1ba753f\",\"salt\":\"d3d4d5d6d7d8d9da\",\"nonce\":\"dbdcdddedfe0e1e2e3e4e5e6\"}",
+			  "tor_proof_signature": null,
+			  "tor_sender_address": null,
+			  "version": "version2"
+			}
 		},
 		"id": 1
 	}
@@ -3113,10 +3845,17 @@ pub trait OwnerRpcV3 {
 		"id": 1,
 		"jsonrpc": "2.0",
 		"result": {
-			"Ok": [
-				true,
-				false
-			]
+			"Ok": {
+			  "amount": 2000000000,
+			  "kernel": "09eac5f5872fa5e08e0c29fd900f1b8f77ff3ad1d0d1c46aeb202cbf92363fe0af",
+			  "outputs": [
+				"082967b3fe580cd110355010ef45450314fb067720db01b0e6873bb083d76708c9",
+				"0989d52e17cd07b2252e4317a5e2f92f74ead54e9baaad4b12d766c141f626dad3"
+			  ],
+			  "reciever_address": "xmgceW7Z2phenRwaBeKvTRZkPMJarwLFa8h5LW5bdHKucaKTeuE2",
+			  "sender_address": "xmgwbyjMEMBojnVadEkwVi1GyL1WPiVE5dziQf3TLedHdrVBPGw5",
+			  "slate": "{\"version_info\":{\"version\":3,\"orig_version\":3,\"block_header_version\":2},\"num_participants\":2,\"id\":\"0436430c-2b02-624c-2032-570501212b01\",\"tx\":{\"offset\":\"363c8f5afec3cf7ded8b38ef912de23ea601da01cc6ac25c3d0625f1af9ecf4b\",\"body\":{\"inputs\":[{\"features\":\"Coinbase\",\"commit\":\"098778ce2243fa34e5876c8cb7f6dbbbd6a5649c1561973a807a6811941c12363c\"},{\"features\":\"Coinbase\",\"commit\":\"0910c1752100733bae49e877286835aab76d5856ef8139b6c6e3f51798aa461b03\"}],\"outputs\":[{\"features\":\"Plain\",\"commit\":\"082967b3fe580cd110355010ef45450314fb067720db01b0e6873bb083d76708c9\",\"proof\":\"828bb24121aa0332c872062a42a8333c3ef81f8ae37d24053d953217368b3cada90410a50509a0b9fcbb5aded41397fc00ca1ff5acdac20d48afb0a3281d21e7026d32fdc6c5157461a35f98a809ffa09187c1e170ea24652ad213b7e4c9878654ac3dd9a8915eaf742db53182fcb42d2d341fbdfe8bd31bd001f4ff2c1ca9f9b1531da29137214f211edb7a5eb8f494cb8945f8527dd25bf7e698515043db4249540720008a708db5342230d05b069c094688ccb7c07d4a4a2293ea76cf999c555dc0ddc757891c360db1901bbb4dc20cae997f875f8de482d8160e05d60f9b0135e0fc313d8f953db78f1ea252449dd81cfa22dd895512ed39d566f0924542b543d25fc9fc7a819d228f3b0ee5e381f088f54893e86437dafc49dd923b3e6dff956ca843f951910379531fac9bb5fd01a182dd32a4c597f92da3c01af37cb9b0ec984500884438e74e54d7e76fa1ae7241d5050b13376310b24761634a6f6eb7cf000082f50ed7c1899d7918023d4f877586f964932a7af72e7a4984ddecfdd1921a2e1b80b00d6bd2e64a3f4cb6915a27a8d17a69d163cf45220a13fcddd15dc2bb91ae4f1b6a67224ab3b23e8d7d785df178ec78a84cf42cea086426f563822c8a4271a0b89bb21f84b643dbf1de21b6395039d673a376492767199fa36ccd9a13628ce61695424091acc16059450d59bc59fa7879e7306f5727217211b0264a6a560f886d520e41406ef45b1668805b88d246c5b2ca5a1762042c85be34fcd420ac3843f32236d079b4bd57d6b8d8013d9d18f8efb55e8e443cd9e1af9b144e7a56c8c6be0138af3b4a6c99bee9109bed2bce2e5145e736b125a2ec19aaf3fff713f6897fdd4158ce2ab04706b062ca2847bf70259c0fc4b0d390dc7fdaf0362047f775a912bd22da9d40f04d9790bcd5ece4b36b74c6c340b48c2926b916e8a9\"},{\"features\":\"Plain\",\"commit\":\"0989d52e17cd07b2252e4317a5e2f92f74ead54e9baaad4b12d766c141f626dad3\",\"proof\":\"6f9368ccc85c67cbe63c343816667d60dd756619f6c7a531c6086183c74be557974e535d82f3a59bacc2bba17393266bee8e2853d2b6522b1320900e55ec4eaa06d9c3da0242fbf3269af9b7988e3004dc6dfefcede0405d7c8fd43e1b7312d2c36a71bcfe3ce478b1f364d7cbb077cb990115e0d24b3873c3d7c3eb7111ce2a37b595edd2b44990dc96c4a56feb1bb9f598335d95e35d3025ca8282e340f3795a7a07b90329b5f5563fa48fe666827c140f5f8031e8d251e5ab0dff1c28437ed4013a39c7c61e34fbb34830e48ff2362443c2350bbe2fdc75f17f67a0285dd886041832957c0e62926bed15aeb2736387b3f89a15a624133eff824f5ad6c6a6680daabfb796760cada8bf9f91d1dbacfc2404c96cddd01860eb2572d64955d476ed976ae56c34fb2ada8f0e39086c772e951c0008d8c2e354681e69184106bc2d48680767b8b0ffb8ff3fe9e1b12f359a313678cc87413cc04b389eecd8ce52ed0702c48b39cde55a883298eed487ea7d747d7f638ea65fd31f4b38dd611d4e60d5e790425f8bc09f3b26b845a37c4525d166a7af7aa0f32590dc843362a783f937033f0be33337367328ce7b9ad7a06ac1c752019d761c8e34e3668cfa75dfdb0a4508eb594ac022f15a40a8722d6c7a6ccd13b6d1f37fe8a173b27cc4918c88b58a8604004624ce32100ae5784fd67d68dce8e42bf9826d1d1f7335b5e972536973c358ba12c80efc5798a6276d813a47e9f3d1e4a84fbf4acc1f26d916babd632077cd1df97e23fbf03b82621f8a0fc461e7b2df4299f987bb87fcfab202c80b79d3c0f572d3cd2bc9afde75e609522fe10bb7a33d2d9b6402a425becfc336a99b74c7c0f3a34f894a76f6ac246e72e74ff9acd06c6ab703d4f183b49143e7748652493396db021a3b3d7926196ec3fa55006697f0a025471eeb4e97fc5f854fb4\"}],\"kernels\":[{\"features\":\"Plain\",\"fee\":\"70000\",\"lock_height\":\"0\",\"excess\":\"09eac5f5872fa5e08e0c29fd900f1b8f77ff3ad1d0d1c46aeb202cbf92363fe0af\",\"excess_sig\":\"66074d25a751c4743342c90ad8ead9454daa00d9b9aed29bca321036d16c4b4da56327d306b10f190853cbb9978e3246d0b232d52082d85f6d790359344d5728\"}]}},\"amount\":\"2000000000\",\"fee\":\"70000\",\"height\":\"5\",\"lock_height\":\"0\",\"ttl_cutoff_height\":null,\"coin_type\":\"mwc\",\"network_type\":\"automatedtests\",\"participant_data\":[{\"id\":\"0\",\"public_blind_excess\":\"02e89cce4499ac1e9bb498dab9e3fab93cc40cd3d26c04a0292e00f4bf272499ec\",\"public_nonce\":\"031b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f\",\"part_sig\":\"8f07ddd5e9f5179cff19486034181ed76505baaad53e5d994064127b56c5841b2146d6fdeddd778ca38567318cd043670358adfe111b3f7d1fc8adb261f56464\",\"message\":null,\"message_sig\":null},{\"id\":\"1\",\"public_blind_excess\":\"02e3c128e436510500616fef3f9a22b15ca015f407c8c5cf96c9059163c873828f\",\"public_nonce\":\"031b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f\",\"part_sig\":\"8f07ddd5e9f5179cff19486034181ed76505baaad53e5d994064127b56c5841bc55e87a5a5316a4ca06dac37f29a9d99cb5a85d60e6799e24db155a6d257f2c3\",\"message\":null,\"message_sig\":null}],\"payment_proof\":{\"sender_address\":\"xmgwbyjMEMBojnVadEkwVi1GyL1WPiVE5dziQf3TLedHdrVBPGw5\",\"receiver_address\":\"xmgceW7Z2phenRwaBeKvTRZkPMJarwLFa8h5LW5bdHKucaKTeuE2\",\"receiver_signature\":\"304402204417c3b64709c7e38197103b6979dacee4e41c3ee44d89ea75191f553e2bbcc2022044c52df100fffd080c95575c92329b6ddbd0c77545e31ee439112655918fe0ee\"},\"compact_slate\":true}"
+			}
 		}
 	}
 	# "#
@@ -3127,8 +3866,8 @@ pub trait OwnerRpcV3 {
 	fn verify_payment_proof(
 		&self,
 		token: Token,
-		proof: PaymentProof,
-	) -> Result<(bool, bool), Error>;
+		proof: TxProof,
+	) -> Result<VerifyProofResult, Error>;
 
 	/**
 	Networked version of [Owner::set_tor_config](struct.Owner.html#method.set_tor_config).
@@ -3483,7 +4222,6 @@ pub trait OwnerRpcV3 {
 		"method": "decode_slatepack_message",
 		"params": {
 			"token": "d202964900000000d302964900000000d402964900000000d502964900000000",
-			"address_index": null,
 			"message": "BEGINSLATE_BIN. 9ahjQefP9gsCcVt 25Po4VP34y95yxE wMmTzzckUkh1tu3 y7WwT5j1ZTL7UyC 4byFhRQM4BmhM92 Y1ukWPJ8BVdpEGU MAJUrU2YbXFLAYT tdqamYotCv4Co3z keD8RdPpX4b. ENDSLATE_BIN."
 		},
 		"id": 1
@@ -3580,15 +4318,15 @@ where
 	fn retrieve_outputs(
 		&self,
 		token: Token,
-		include_spent: bool,
-		refresh_from_node: bool,
+		include_spent: Option<bool>,
+		refresh_from_node: Option<bool>,
 		tx_id: Option<u32>,
 	) -> Result<(bool, Vec<OutputCommitMapping>), Error> {
 		Owner::retrieve_outputs(
 			self,
 			(&token.keychain_mask).as_ref(),
-			include_spent,
-			refresh_from_node,
+			include_spent.unwrap_or(false),
+			refresh_from_node.unwrap_or(true),
 			tx_id,
 		)
 	}
@@ -3596,17 +4334,19 @@ where
 	fn retrieve_txs(
 		&self,
 		token: Token,
-		refresh_from_node: bool,
+		refresh_from_node: Option<bool>,
 		tx_id: Option<u32>,
 		tx_slate_id: Option<Uuid>,
+		show_last_four_days: Option<bool>,
 	) -> Result<(bool, Vec<TxLogEntryAPI>), Error> {
 		Owner::retrieve_txs(
 			self,
 			(&token.keychain_mask).as_ref(),
-			refresh_from_node,
+			refresh_from_node.unwrap_or(true),
 			tx_id,
 			tx_slate_id,
 			None,
+			show_last_four_days,
 		)
 		.map(|(b, tx)| {
 			(
@@ -3621,16 +4361,18 @@ where
 	fn query_txs(
 		&self,
 		token: Token,
-		refresh_from_node: bool,
+		refresh_from_node: Option<bool>,
 		query: RetrieveTxQueryArgs,
+		show_last_four_days: Option<bool>,
 	) -> Result<(bool, Vec<TxLogEntryAPI>), Error> {
 		Owner::retrieve_txs(
 			self,
 			(&token.keychain_mask).as_ref(),
-			refresh_from_node,
+			refresh_from_node.unwrap_or(true),
 			None,
 			None,
 			Some(query),
+			show_last_four_days,
 		)
 		.map(|(b, tx)| {
 			(
@@ -3645,19 +4387,31 @@ where
 	fn retrieve_summary_info(
 		&self,
 		token: Token,
-		refresh_from_node: bool,
-		minimum_confirmations: u64,
+		refresh_from_node: Option<bool>,
+		minimum_confirmations: Option<u64>,
 	) -> Result<(bool, WalletInfo), Error> {
 		Owner::retrieve_summary_info(
 			self,
 			(&token.keychain_mask).as_ref(),
-			refresh_from_node,
-			minimum_confirmations,
+			refresh_from_node.unwrap_or(true),
+			minimum_confirmations.unwrap_or(1),
 		)
 	}
 
 	fn init_send_tx(&self, token: Token, args: InitTxArgs) -> Result<VersionedSlate, Error> {
-		let slate = Owner::init_send_tx(self, (&token.keychain_mask).as_ref(), &args, 1)?;
+		let tx_session = Some(RefCell::new(TxSession::new()));
+		let slate =
+			Owner::init_send_tx(self, (&token.keychain_mask).as_ref(), &tx_session, &args, 1)?;
+		{
+			// Save session only on success.
+			wallet_lock!(self.wallet_inst, w);
+			tx_session.unwrap().borrow_mut().save_tx_data(
+				&mut **w,
+				(&token.keychain_mask).as_ref(),
+				&slate.id,
+			)?;
+		}
+
 		// Return plain slate. If caller don't want sent slate with this API, than probvably caller want
 		// handle the workflow in lower level.
 		// If caller did send with thius API - then the slate is just for logging. For logging it is
@@ -3672,7 +4426,18 @@ where
 		token: Token,
 		args: IssueInvoiceTxArgs,
 	) -> Result<VersionedSlate, Error> {
-		let slate = Owner::issue_invoice_tx(self, (&token.keychain_mask).as_ref(), &args)?;
+		let tx_session = Some(RefCell::new(TxSession::new()));
+		let slate =
+			Owner::issue_invoice_tx(self, (&token.keychain_mask).as_ref(), &tx_session, &args)?;
+		{
+			// Save session only on success.
+			wallet_lock!(self.wallet_inst, w);
+			tx_session.unwrap().borrow_mut().save_tx_data(
+				&mut **w,
+				(&token.keychain_mask).as_ref(),
+				&slate.id,
+			)?;
+		}
 
 		// Invoice slate respond does a slatepack encoding if recipient is defined.
 
@@ -3715,8 +4480,23 @@ where
 			}
 		}
 
-		let out_slate =
-			Owner::process_invoice_tx(self, (&token.keychain_mask).as_ref(), &slate_from, &args)?;
+		let tx_session = Some(RefCell::new(TxSession::new()));
+		let out_slate = Owner::process_invoice_tx(
+			self,
+			(&token.keychain_mask).as_ref(),
+			&tx_session,
+			&slate_from,
+			&args,
+		)?;
+		{
+			// Save session only on success.
+			wallet_lock!(self.wallet_inst, w);
+			tx_session.unwrap().borrow_mut().save_tx_data(
+				&mut **w,
+				(&token.keychain_mask).as_ref(),
+				&out_slate.id,
+			)?;
+		}
 
 		let res_slate = Owner::encrypt_slate(
 			self,
@@ -3740,7 +4520,8 @@ where
 			Owner::decrypt_versioned_slate(self, (&token.keychain_mask).as_ref(), in_slate)
 				.map_err(|e| Error::SlatepackDecodeError(format!("{}", e)))?;
 
-		let out_slate = Owner::finalize_tx(self, (&token.keychain_mask).as_ref(), &slate_from)?;
+		let out_slate =
+			Owner::finalize_tx(self, (&token.keychain_mask).as_ref(), &None, &slate_from)?;
 
 		let res_slate = Owner::encrypt_slate(
 			self,
@@ -3771,6 +4552,7 @@ where
 		Owner::tx_lock_outputs(
 			self,
 			(&token.keychain_mask).as_ref(),
+			&None,
 			&slate_from,
 			None, // RPC doesn't support address
 			participant_id,
@@ -3815,6 +4597,7 @@ where
 				tx.kernel_excess.clone(),
 				tx.kernel_offset.clone(),
 				tx.kernel_lookup_min_height.clone(),
+				#[cfg(feature = "grin_proof")]
 				tx.payment_proof.clone(),
 				tx.input_commits
 					.iter()
@@ -3833,14 +4616,14 @@ where
 		.map(|x| x.map(TransactionV3::from))
 	}
 
-	fn post_tx(&self, token: Token, tx: TransactionV3, fluff: bool) -> Result<(), Error> {
+	fn post_tx(&self, token: Token, tx: TransactionV3, fluff: Option<bool>) -> Result<(), Error> {
 		Owner::post_tx(
 			self,
 			(&token.keychain_mask).as_ref(),
 			&Transaction::try_from(tx).map_err(|e| {
 				Error::GenericError(format!("Unable convert V3 transaction, {}", e))
 			})?,
-			fluff,
+			fluff.unwrap_or(false),
 		)
 	}
 
@@ -3873,13 +4656,13 @@ where
 		&self,
 		token: Token,
 		start_height: Option<u64>,
-		delete_unconfirmed: bool,
+		delete_unconfirmed: Option<bool>,
 	) -> Result<(), Error> {
 		Owner::scan(
 			self,
 			(&token.keychain_mask).as_ref(),
 			start_height,
-			delete_unconfirmed,
+			delete_unconfirmed.unwrap_or(false),
 		)
 	}
 
@@ -4013,8 +4796,8 @@ where
 		Owner::stop_updater(self)
 	}
 
-	fn get_updater_messages(&self, count: u32) -> Result<Vec<StatusMessage>, Error> {
-		Owner::get_updater_messages(self, count as usize)
+	fn get_updater_messages(&self, count: Option<u32>) -> Result<Vec<StatusMessage>, Error> {
+		Owner::get_updater_messages(self, count)
 	}
 
 	fn get_mqs_address(&self, token: Token) -> Result<ProvableAddress, Error> {
@@ -4034,25 +4817,18 @@ where
 	fn retrieve_payment_proof(
 		&self,
 		token: Token,
-		refresh_from_node: bool,
 		tx_id: Option<u32>,
 		tx_slate_id: Option<Uuid>,
-	) -> Result<PaymentProof, Error> {
-		Owner::retrieve_payment_proof(
-			self,
-			(&token.keychain_mask).as_ref(),
-			refresh_from_node,
-			tx_id,
-			tx_slate_id,
-		)
+	) -> Result<TxProof, Error> {
+		Owner::get_stored_tx_proof(self, (&token.keychain_mask).as_ref(), tx_id, tx_slate_id)
 	}
 
 	fn verify_payment_proof(
 		&self,
-		token: Token,
-		proof: PaymentProof,
-	) -> Result<(bool, bool), Error> {
-		Owner::verify_payment_proof(self, (&token.keychain_mask).as_ref(), &proof)
+		_token: Token,
+		proof: TxProof,
+	) -> Result<VerifyProofResult, Error> {
+		Owner::verify_tx_proof(self, &proof)
 	}
 
 	fn set_tor_config(&self, tor_config: Option<TorConfig>) -> Result<(), Error> {
@@ -4139,5 +4915,5 @@ where
 // Keeping as a placeholder for doc tests
 #[test]
 fn owner_api_v3_test() {
-	// use crate as mwc_wallet_api;
+	//use crate as mwc_wallet_api;
 }

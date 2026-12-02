@@ -15,6 +15,7 @@
 
 //! Controller for wallet.. instantiates and handles listeners (or single-run
 //! invocations) as needed.
+
 use crate::api::{self, ApiServer, BasicAuthMiddleware, ResponseFuture, Router, TLSConfig};
 use crate::libwallet::{
 	NodeClient, NodeVersionInfo, Slate, WalletInst, WalletLCProvider, MWC_BLOCK_HEADER_VERSION,
@@ -32,6 +33,7 @@ use mwc_wallet_util::OnionV3Address;
 use qr_code::QrCode;
 use serde::{Deserialize, Serialize};
 use serde_json;
+use std::cell::RefCell;
 
 use mwc_wallet_impls::{
 	Address, CloseReason, HttpDataSender, MWCMQPublisher, MWCMQSAddress, MWCMQSubscriber,
@@ -51,26 +53,36 @@ use crate::impls::tor::config as tor_config;
 use crate::impls::tor::process as tor_process;
 use crate::impls::tor::{bridge as tor_bridge, proxy as tor_proxy};
 use crate::keychain::Keychain;
+#[cfg(feature = "libp2p")]
 use chrono::Utc;
-use easy_jsonrpc_mw::{Handler, MaybeReply};
+use easy_jsonrpc_mwc::{Handler, MaybeReply};
 use ed25519_dalek::PublicKey as DalekPublicKey;
 use log::Level;
 use mwc_wallet_impls::tor;
 use mwc_wallet_libwallet::proof::crypto;
 use mwc_wallet_libwallet::proof::proofaddress;
 use mwc_wallet_libwallet::proof::proofaddress::ProvableAddress;
+use mwc_wallet_libwallet::types::TxSession;
+#[cfg(feature = "libp2p")]
 use mwc_wallet_util::mwc_core::core::TxKernel;
+#[cfg(feature = "libp2p")]
 use mwc_wallet_util::mwc_p2p;
+#[cfg(feature = "libp2p")]
 use mwc_wallet_util::mwc_p2p::libp2p_connection;
+#[cfg(feature = "libp2p")]
 use mwc_wallet_util::mwc_util::secp::pedersen::Commitment;
 use mwc_wallet_util::mwc_util::secp::{ContextFlag, Secp256k1};
 use mwc_wallet_util::mwc_util::static_secp_instance;
 use std::collections::HashMap;
 use std::convert::TryFrom;
-use std::net::{SocketAddr, SocketAddrV4};
+use std::net::SocketAddr;
+#[cfg(feature = "libp2p")]
+use std::net::SocketAddrV4;
 use std::pin::Pin;
 use std::sync::mpsc::Sender;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
+#[cfg(feature = "libp2p")]
+use std::sync::RwLock;
 use std::thread;
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime};
@@ -228,9 +240,9 @@ where
 		.map_err(|e| Error::TorConfig(format!("Unable to build onion address, {}", e)))?;
 
 	let mut hm_tor_bridge: HashMap<String, String> = HashMap::new();
-	let mut tor_timeout = 200;
+	let mut tor_timeout = 60;
 	if bridge.bridge_line.is_some() {
-		tor_timeout = 300;
+		tor_timeout = 120;
 		let bridge_config = tor_bridge::TorBridge::try_from(bridge.clone())
 			.map_err(|e| Error::TorConfig(format!("{}", e)))?;
 		hm_tor_bridge = bridge_config
@@ -428,11 +440,10 @@ where
 		dest_acct_name: &Option<String>,
 		secp: &Secp256k1,
 	) -> Result<(), Error> {
-		let owner_api = Owner::new(self.wallet.clone(), None, None);
 		let foreign_api = Foreign::new(self.wallet.clone(), None, None);
-		let mask = self.keychain_mask.lock().clone();
 
 		if slate.num_participants > slate.participant_data.len() {
+			let tx_session = Some(RefCell::new(TxSession::new()));
 			//TODO: this needs to be changed to properly figure out if this slate is an invoice or a send
 			if slate.tx_or_err()?.inputs().len() == 0 {
 				// mwc-wallet doesn't support invoices
@@ -440,7 +451,7 @@ where
 
 				// reject by default unless wallet is set to auto accept invoices under a certain threshold
 
-				let max_auto_accept_invoice = self
+				/*let max_auto_accept_invoice = self
 					.max_auto_accept_invoice
 					.ok_or(Error::DoesNotAcceptInvoices)?;
 
@@ -496,6 +507,9 @@ where
 					min_fee: None,
 				};
 
+				let owner_api = Owner::new(self.wallet.clone(), None, None);
+				let mask = self.keychain_mask.lock().clone();
+
 				*slate = owner_api.process_invoice_tx((&mask).as_ref(), slate, &params)?;
 
 				owner_api.tx_lock_outputs(
@@ -503,10 +517,16 @@ where
 					slate,
 					Some(from.get_full_name()),
 					1,
-				)?;
+				)?;*/
 			} else {
 				let s = foreign_api
-					.receive_tx(slate, Some(from.get_full_name()), dest_acct_name, None)
+					.receive_tx(
+						&tx_session,
+						slate,
+						Some(from.get_full_name()),
+						dest_acct_name,
+						None,
+					)
 					.map_err(|e| {
 						Error::LibWallet(format!(
 							"Unable to process incoming slate, receive_tx failed, {}",
@@ -532,6 +552,20 @@ where
 				slate.id.to_string(),
 				from.get_stripped()
 			));
+
+			{
+				debug_assert!(tx_session
+					.as_ref()
+					.unwrap()
+					.borrow()
+					.get_context_participant()
+					.is_none());
+				wallet_lock!(self.wallet, w);
+				tx_session
+					.unwrap()
+					.borrow_mut()
+					.save_tx_data(&mut **w, None, &slate.id)?;
+			}
 
 			Ok(())
 		} else {
@@ -889,6 +923,7 @@ where
 
 /// Start libp2p listener thread.
 /// stop_mutex allows to stop the thread when value will be 0
+#[cfg(feature = "libp2p")]
 pub fn start_libp2p_listener<L, C, K>(
 	wallet: Arc<Mutex<Box<dyn WalletInst<'static, L, C, K> + 'static>>>,
 	tor_secret: [u8; 32],
@@ -1128,9 +1163,11 @@ where
 
 		let check_tor_connection = tor_info.is_some();
 
+		#[cfg(feature = "libp2p")]
 		let libp2p_stop = Arc::new(std::sync::Mutex::new(1));
 
 		// Starting libp2p listener
+		#[cfg(feature = "libp2p")]
 		let tor_process = if tor_info.is_some() && libp2p_listen_port.is_some() {
 			let tor_info = tor_info.unwrap();
 			let libp2p_listen_port = libp2p_listen_port.unwrap();
@@ -1146,6 +1183,14 @@ where
 		} else if tor_info.is_some() {
 			let tor_info = tor_info.unwrap();
 			Some((tor_info.0, None))
+		} else {
+			None
+		};
+
+		#[cfg(not(feature = "libp2p"))]
+		let tor_process = if tor_info.is_some() {
+			let tor_info = tor_info.unwrap();
+			Some(tor_info.0)
 		} else {
 			None
 		};
@@ -1229,6 +1274,7 @@ where
 		tor::status::set_tor_address(None);
 
 		// Stopping tor, we failed to start in any case
+		#[cfg(feature = "libp2p")]
 		if let Some((mut tor_process, libp2p_handle)) = tor_process {
 			let _ = tor_process.kill();
 			// stopping libp2p listener first
@@ -1236,6 +1282,11 @@ where
 				*libp2p_stop.lock().unwrap() = 0;
 				let _ = libp2p_handle.join();
 			}
+		}
+
+		#[cfg(not(feature = "libp2p"))]
+		if let Some(mut tor_process) = tor_process {
+			let _ = tor_process.kill();
 		}
 
 		if res.is_err() {

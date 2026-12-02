@@ -24,6 +24,9 @@ use crate::libwallet::{
 use crate::util::secp::key::SecretKey;
 use crate::util::Mutex;
 use ed25519_dalek::PublicKey as DalekPublicKey;
+use libwallet::types::TxSession;
+use libwallet::wallet_lock;
+use std::cell::RefCell;
 use std::sync::Arc;
 
 /// ForeignAPI Middleware Check callback
@@ -218,9 +221,7 @@ where
 	/// ```
 
 	pub fn get_proof_address(&self) -> Result<String, Error> {
-		let mut w_lock = self.wallet_inst.lock();
-		let w = w_lock.lc_provider()?.wallet_inst()?;
-
+		wallet_lock!(self.wallet_inst, w);
 		foreign::get_proof_address(&mut **w, (&self.keychain_mask).as_ref())
 	}
 
@@ -275,8 +276,7 @@ where
 	/// ```
 
 	pub fn build_coinbase(&self, block_fees: &BlockFees) -> Result<CbData, Error> {
-		let mut w_lock = self.wallet_inst.lock();
-		let w = w_lock.lc_provider()?.wallet_inst()?;
+		wallet_lock!(self.wallet_inst, w);
 		if let Some(m) = self.middleware.as_ref() {
 			m(
 				ForeignCheckMiddlewareFn::BuildCoinbase,
@@ -332,11 +332,13 @@ where
 
 	pub fn verify_slate_messages(&self, slate: &Slate) -> Result<(), Error> {
 		if let Some(m) = self.middleware.as_ref() {
-			let mut w_lock = self.wallet_inst.lock();
-			let w = w_lock.lc_provider()?.wallet_inst()?;
+			let version_info = {
+				wallet_lock!(self.wallet_inst, w);
+				w.w2n_client().get_version_info()
+			};
 			m(
 				ForeignCheckMiddlewareFn::VerifySlateMessages,
-				w.w2n_client().get_version_info(),
+				version_info,
 				Some(slate),
 			)?;
 		}
@@ -391,7 +393,7 @@ where
 	///
 	/// // . . .
 	/// // Obtain a sent slate somehow
-	/// let result = api_foreign.receive_tx(&slate, None, &None, None);
+	/// let result = api_foreign.receive_tx(&None, &slate, None, &None, None);
 	///
 	/// if let Ok(slate) = result {
 	///     // Send back to recipient somehow
@@ -401,13 +403,13 @@ where
 
 	pub fn receive_tx(
 		&self,
+		tx_session: &Option<RefCell<TxSession>>,
 		slate: &Slate,
 		address: Option<String>,
 		dest_acct_name: &Option<String>,
 		message: Option<String>,
 	) -> Result<Slate, Error> {
-		let mut w_lock = self.wallet_inst.lock();
-		let w = w_lock.lc_provider()?.wallet_inst()?;
+		wallet_lock!(self.wallet_inst, w);
 		if let Some(m) = self.middleware.as_ref() {
 			m(
 				ForeignCheckMiddlewareFn::ReceiveTx,
@@ -419,6 +421,7 @@ where
 		let (slate, _context) = foreign::receive_tx(
 			&mut **w,
 			(&self.keychain_mask).as_ref(),
+			tx_session,
 			slate,
 			address,
 			None,
@@ -467,20 +470,23 @@ where
 	///     amount: 10_000_000_000,
 	///     ..Default::default()
 	/// };
-	/// let result = api_owner.issue_invoice_tx(None, &args);
+	/// let result = api_owner.issue_invoice_tx(None, &None, &args);
 	///
 	/// // If result okay, send to payer, who will apply the transaction via their
 	/// // owner API, then send back the slate
 	/// // ...
 	/// # let slate = Slate::blank(2, false);
 	///
-	/// let slate = api_foreign.finalize_invoice_tx(&slate);
+	/// let slate = api_foreign.finalize_invoice_tx(&None, &slate);
 	/// // if okay, then post via the owner API
 	/// ```
 
-	pub fn finalize_invoice_tx(&self, slate: &Slate) -> Result<Slate, Error> {
-		let mut w_lock = self.wallet_inst.lock();
-		let w = w_lock.lc_provider()?.wallet_inst()?;
+	pub fn finalize_invoice_tx(
+		&self,
+		tx_session: &Option<RefCell<TxSession>>,
+		slate: &Slate,
+	) -> Result<Slate, Error> {
+		wallet_lock!(self.wallet_inst, w);
 		if let Some(m) = self.middleware.as_ref() {
 			m(
 				ForeignCheckMiddlewareFn::FinalizeInvoiceTx,
@@ -491,6 +497,7 @@ where
 		foreign::finalize_invoice_tx(
 			&mut **w,
 			(&self.keychain_mask).as_ref(),
+			tx_session,
 			slate,
 			true,
 			self.doctest_mode,
@@ -520,8 +527,7 @@ where
 		&self,
 		encrypted_slate: VersionedSlate,
 	) -> Result<(Slate, SlatePurpose, Option<DalekPublicKey>), Error> {
-		let mut w_lock = self.wallet_inst.lock();
-		let w = w_lock.lc_provider()?.wallet_inst()?;
+		wallet_lock!(self.wallet_inst, w);
 		let (slate, content, sender, _receiver) = foreign::decrypt_slate(
 			&mut **w,
 			(&self.keychain_mask).as_ref(),
@@ -541,8 +547,7 @@ where
 		address_index: Option<u32>,
 		use_test_rng: bool,
 	) -> Result<VersionedSlate, Error> {
-		let mut w_lock = self.wallet_inst.lock();
-		let w = w_lock.lc_provider()?.wallet_inst()?;
+		wallet_lock!(self.wallet_inst, w);
 		let vslate = foreign::encrypt_slate(
 			&mut **w,
 			(&self.keychain_mask).as_ref(),

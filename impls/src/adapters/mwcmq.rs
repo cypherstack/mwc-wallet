@@ -31,9 +31,9 @@ use mwc_wallet_libwallet::slatepack::SlatePurpose;
 use mwc_wallet_libwallet::swap::message::Message;
 use mwc_wallet_libwallet::swap::message::SwapMessage;
 use mwc_wallet_libwallet::{Slate, SlateVersion, VersionedSlate};
+use mwc_wallet_util::mwc_core::global;
 use mwc_wallet_util::mwc_util::secp::key::SecretKey;
 use mwc_wallet_util::mwc_util::secp::Secp256k1;
-use regex::Regex;
 use std::collections::HashMap;
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -43,8 +43,6 @@ use std::time::Duration;
 use std::{thread, time};
 
 extern crate nanoid;
-
-const TIMEOUT_ERROR_REGEX: &str = r"timed out";
 
 // MQS enforced to have a single instance. And different compoments migth manage
 // instances separatlly.
@@ -153,13 +151,14 @@ impl SlateSender for MwcMqsChannel {
 		_slatepack_secret: &DalekSecretKey,
 		_recipients: Option<DalekPublicKey>,
 		_other_wallet_version: Option<(SlateVersion, Option<String>)>,
-		_height: u64,
 		secp: &Secp256k1,
 	) -> Result<Slate, Error> {
 		if !send_tx {
-			return Err(Error::MqsGenericError(
-				"MWCMQS doesn't support invoice transactions".into(),
-			));
+			if global::is_mainnet() {
+				return Err(Error::MqsGenericError(
+					"MWCMQS doesn't support invoice transactions".into(),
+				));
+			}
 		}
 
 		if let Some((mwcmqs_publisher, mwcmqs_subscriber)) = get_mwcmqs_brocker() {
@@ -410,7 +409,7 @@ impl MWCMQSBroker {
 		let serde_json = serde_json::to_string(&slate)
 			.map_err(|e| Error::MqsGenericError(format!("Unable convert Slate to Json, {}", e)))?;
 
-		let message = EncryptedMessage::new(serde_json, &to.address, &pkey, &skey, secp)
+		let message = EncryptedMessage::new(serde_json, &to.address, &pkey, &skey, secp, false)
 			.map_err(|e| Error::GenericError(format!("Unable encrypt slate, {}", e)))?;
 
 		let message_ser = &serde_json::to_string(&message).map_err(|e| {
@@ -469,6 +468,7 @@ impl MWCMQSBroker {
 			&pkey,
 			&skey,
 			secp,
+			false,
 		)
 		.map_err(|e| Error::GenericError(format!("Unable encrypt slate, {}", e)))?;
 
@@ -567,6 +567,7 @@ impl MWCMQSBroker {
 			&pkey,
 			&skey,
 			secp,
+			false,
 		)
 		.map_err(|e| Error::GenericError(format!("Unable encrypt slate, {}", e)))?;
 
@@ -762,7 +763,7 @@ impl MWCMQSBroker {
 		));
 
 		if is_error {
-			print!(
+			println!(
 				"ERROR: Failed to start mwcmqs subscriber. Error connecting to {}:{}",
 				self.mwcmqs_domain, self.mwcmqs_port
 			);
@@ -782,7 +783,7 @@ impl MWCMQSBroker {
 					break;
 				}
 
-				let secs = if !connected { 2 } else { 120 };
+				let secs = if !connected { 15 } else { 120 };
 				let cl = reqwest::blocking::Client::builder()
 					.timeout(Duration::from_secs(secs))
 					.build();
@@ -803,9 +804,7 @@ impl MWCMQSBroker {
 
 				if !resp_result.is_ok() {
 					let err_message = format!("{:?}", resp_result);
-					let re = Regex::new(TIMEOUT_ERROR_REGEX).unwrap();
-					let captures = re.captures(&err_message);
-					if captures.is_none() {
+					if !err_message.contains("source: TimedOut") {
 						// This was not a timeout. Sleep first.
 						if connected {
 							is_in_warning = true;
@@ -829,7 +828,7 @@ impl MWCMQSBroker {
 						delcount = 0;
 						if !connected {
 							if is_in_warning {
-								self.do_log_info(format!(
+								self.do_log_warn(format!(
 									"INFO: mwcmqs listener [{}] reestablished connection. tid=[{}]",
 									cloned_cloned_address.get_stripped(),
 									nanoid
@@ -847,9 +846,10 @@ impl MWCMQSBroker {
 							cloned_cloned_address.get_stripped(),
 							nanoid
 						));
+						connected = true;
 					} else if !connected && !isnginxerror {
 						if is_in_warning {
-							self.do_log_info(format!(
+							self.do_log_warn(format!(
 								"INFO: listener [{}] reestablished connection.",
 								cloned_cloned_address.get_stripped()
 							));
@@ -966,8 +966,9 @@ impl MWCMQSBroker {
 									// our connection message
 									continue;
 								} else {
-									self.print_error([].to_vec(), "message id expected", -102);
-									is_error = true;
+									// Might happen because of sleep
+									//self.print_error([].to_vec(), "message id expected", -102);
+									// is_error = true;
 									continue;
 								}
 							}
@@ -982,7 +983,7 @@ impl MWCMQSBroker {
 							|| msgvec[itt] == "closenewlogin"
 						{
 							if cloned_running.load(Ordering::SeqCst) {
-								print!("\nERROR: new login detected. mwcmqs listener will stop!",);
+								println!("\nERROR: new login detected. mwcmqs listener will stop!",);
 							}
 							break_out = true;
 							break; // stop listener

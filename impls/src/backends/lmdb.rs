@@ -32,28 +32,35 @@ use crate::core::ser;
 use crate::libwallet::{
 	swap::ethereum::EthereumWallet, AcctPathMapping, Context, Error, NodeClient, OutputData,
 	ScannedBlockInfo, TxLogEntry, TxProof, WalletBackend, WalletOutputBatch,
+	CONTEXT_STORAGE_VERSION,
 };
 use crate::util::secp::constants::SECRET_KEY_SIZE;
 use crate::util::secp::key::SecretKey;
 use crate::util::{self, ToHex};
 
+#[cfg(feature = "libp2p")]
 use mwc_wallet_libwallet::IntegrityContext;
-use mwc_wallet_util::mwc_core::ser::DeserializationMode;
+use mwc_wallet_util::mwc_core::ser::{DeserializationMode, Readable};
+use mwc_wallet_util::mwc_util::secp::pedersen::Commitment;
 use rand::rngs::mock::StepRng;
 use rand::thread_rng;
 
 pub const DB_DIR: &str = "db";
 pub const TX_SAVE_DIR: &str = "saved_txs";
+pub const TX_ARCHIVE_DIR: &str = "archived_txs";
 
 const OUTPUT_PREFIX: u8 = b'o';
+const OUTPUT_ARCHIVE_PREFIX: u8 = b'O';
 const DERIV_PREFIX: u8 = b'd';
 const CONFIRMED_HEIGHT_PREFIX: u8 = b'c';
 const PRIVATE_TX_CONTEXT_PREFIX: u8 = b'p';
 const TX_LOG_ENTRY_PREFIX: u8 = b't';
+const TX_ARCHIVE_LOG_ENTRY_PREFIX: u8 = b'T';
 const TX_LOG_ID_PREFIX: u8 = b'i';
 const ACCOUNT_PATH_MAPPING_PREFIX: u8 = b'a';
 const LAST_SCANNED_BLOCK: u8 = b'm'; // pre v3.0 was l
 const LAST_WORKING_NODE_INDEX: u8 = b'n';
+#[cfg(feature = "libp2p")]
 const INTEGRITY_CONTEXT_PREFIX: u8 = b'g';
 const FLAGS: u8 = b'f'; // pre v3.0 was l
 
@@ -64,8 +71,61 @@ pub fn wallet_db_exists(data_file_dir: &str) -> bool {
 	db_path.exists()
 }
 
+/// XOR masks for the secret fields of a stored private transaction context.
+struct PrivateCtxMasks {
+	blind: [u8; SECRET_KEY_SIZE],
+	nonce: [u8; SECRET_KEY_SIZE],
+	initial_blind: [u8; SECRET_KEY_SIZE],
+	initial_nonce: [u8; SECRET_KEY_SIZE],
+}
+
+impl PrivateCtxMasks {
+	/// Masks or unmasks (XOR is its own inverse) the secret fields of `ctx`
+	/// that are masked in records of the given storage version.
+	fn apply(&self, ctx: &mut Context, storage_version: u8) {
+		for i in 0..SECRET_KEY_SIZE {
+			ctx.sec_key.0[i] ^= self.blind[i];
+			ctx.sec_nonce.0[i] ^= self.nonce[i];
+		}
+		if storage_version >= 1 {
+			for i in 0..SECRET_KEY_SIZE {
+				ctx.initial_sec_key.0[i] ^= self.initial_blind[i];
+				ctx.initial_sec_nonce.0[i] ^= self.initial_nonce[i];
+			}
+		}
+	}
+}
+
+/// h(root_key|slate_id|label), truncated to a secret key's length.
+fn private_ctx_mask(root_key: &SecretKey, slate_id: &[u8], label: &[u8]) -> [u8; SECRET_KEY_SIZE] {
+	let mut hasher = Blake2b::new(SECRET_KEY_SIZE);
+	hasher.update(&root_key.0[..]);
+	hasher.update(&slate_id[..]);
+	hasher.update(label);
+	let hash = hasher.finalize();
+	let mut ret = [0; SECRET_KEY_SIZE];
+	ret.copy_from_slice(&hash.as_bytes()[0..SECRET_KEY_SIZE]);
+	ret
+}
+
+fn private_ctx_masks<K>(keychain: &K, slate_id: &[u8]) -> Result<PrivateCtxMasks, Error>
+where
+	K: Keychain,
+{
+	let root_key = keychain.derive_key(0, &K::root_key_id(), SwitchCommitmentType::Regular)?;
+	// "blind" and "nonce" are the labels used since the first version of this
+	// format and must not change, or existing records stop decoding.
+	Ok(PrivateCtxMasks {
+		blind: private_ctx_mask(&root_key, slate_id, b"blind"),
+		nonce: private_ctx_mask(&root_key, slate_id, b"nonce"),
+		initial_blind: private_ctx_mask(&root_key, slate_id, b"initial_blind"),
+		initial_nonce: private_ctx_mask(&root_key, slate_id, b"initial_nonce"),
+	})
+}
+
 /// Helper to derive XOR keys for storing private transaction keys in the DB
 /// (blind_xor_key, nonce_xor_key)
+#[cfg(feature = "libp2p")]
 fn private_ctx_xor_keys<K>(
 	keychain: &K,
 	slate_id: &[u8],
@@ -73,28 +133,8 @@ fn private_ctx_xor_keys<K>(
 where
 	K: Keychain,
 {
-	let root_key = keychain.derive_key(0, &K::root_key_id(), SwitchCommitmentType::Regular)?;
-
-	// derive XOR values for storing secret values in DB
-	// h(root_key|slate_id|"blind")
-	let mut hasher = Blake2b::new(SECRET_KEY_SIZE);
-	hasher.update(&root_key.0[..]);
-	hasher.update(&slate_id[..]);
-	hasher.update(&b"blind"[..]);
-	let blind_xor_key = hasher.finalize();
-	let mut ret_blind = [0; SECRET_KEY_SIZE];
-	ret_blind.copy_from_slice(&blind_xor_key.as_bytes()[0..SECRET_KEY_SIZE]);
-
-	// h(root_key|slate_id|"nonce")
-	let mut hasher = Blake2b::new(SECRET_KEY_SIZE);
-	hasher.update(&root_key.0[..]);
-	hasher.update(&slate_id[..]);
-	hasher.update(&b"nonce"[..]);
-	let nonce_xor_key = hasher.finalize();
-	let mut ret_nonce = [0; SECRET_KEY_SIZE];
-	ret_nonce.copy_from_slice(&nonce_xor_key.as_bytes()[0..SECRET_KEY_SIZE]);
-
-	Ok((ret_blind, ret_nonce))
+	let m = private_ctx_masks(keychain, slate_id)?;
+	Ok((m.blind, m.nonce))
 }
 
 pub struct LMDBBackend<'ck, C, K>
@@ -128,6 +168,9 @@ where
 		fs::create_dir_all(&db_path).expect("Couldn't create wallet backend directory!");
 
 		let stored_tx_path = path::Path::new(data_file_dir).join(TX_SAVE_DIR);
+		fs::create_dir_all(&stored_tx_path)
+			.expect("Couldn't create wallet backend tx storage directory!");
+		let stored_tx_path = path::Path::new(data_file_dir).join(TX_ARCHIVE_DIR);
 		fs::create_dir_all(&stored_tx_path)
 			.expect("Couldn't create wallet backend tx storage directory!");
 
@@ -178,6 +221,46 @@ where
 	pub fn exists(data_file_dir: &str) -> bool {
 		let db_path = path::Path::new(data_file_dir).join(DB_DIR);
 		db_path.exists()
+	}
+
+	fn iter_impl<'a, T: Readable + 'a>(&'a self, prefix: u8) -> Box<dyn Iterator<Item = T> + 'a> {
+		let protocol_version = self.db.protocol_version();
+		let prefix_iter = self.db.iter(&[prefix], move |_, mut v| {
+			ser::deserialize(
+				&mut v,
+				protocol_version,
+				ser::DeserializationMode::default(),
+			)
+			.map_err(From::from)
+		});
+		let iter = prefix_iter.expect("deserialize").into_iter();
+		Box::new(iter)
+	}
+
+	pub fn archive_mwctx_data(&self, tx: &TxLogEntry) -> Result<(), Error> {
+		let filename = match tx.stored_tx.clone() {
+			Some(f) => f,
+			None => match tx.tx_slate_id {
+				Some(uuid) => format!("{}.mwctx", uuid),
+				None => return Ok(()),
+			},
+		};
+
+		let path_from = path::Path::new(&self.data_file_dir)
+			.join(TX_SAVE_DIR)
+			.join(filename.clone());
+
+		if !path_from.exists() {
+			return Ok(());
+		}
+
+		let path_to = path::Path::new(&self.data_file_dir)
+			.join(TX_ARCHIVE_DIR)
+			.join(filename);
+
+		fs::rename(&path_from, &path_to)?;
+
+		Ok(())
 	}
 }
 
@@ -263,24 +346,15 @@ where
 	}
 
 	/// return the version of the commit for caching
-	fn calc_commit_for_cache(
-		&mut self,
+	fn calc_commit(
+		&self,
 		keychain_mask: Option<&SecretKey>,
 		amount: u64,
 		id: &Identifier,
-	) -> Result<Option<String>, Error> {
-		//TODO: Check if this is really necessary, it's the only thing
-		//preventing removing the need for config in the wallet backend
-		/*if self.config.no_commit_cache == Some(true) {
-			Ok(None)
-		} else {*/
-		Ok(Some(
-			self.keychain(keychain_mask)?
-				.commit(amount, &id, SwitchCommitmentType::Regular)?
-				.0
-				.to_hex(), // TODO: proper support for different switch commitment schemes
-		))
-		/*}*/
+	) -> Result<Commitment, Error> {
+		Ok(self
+			.keychain(keychain_mask)?
+			.commit(amount, &id, SwitchCommitmentType::Regular)?)
 	}
 
 	/// Set parent path by account name
@@ -314,31 +388,19 @@ where
 	}
 
 	fn iter<'a>(&'a self) -> Box<dyn Iterator<Item = OutputData> + 'a> {
-		let protocol_version = self.db.protocol_version();
-		let prefix_iter = self.db.iter(&[OUTPUT_PREFIX], move |_, mut v| {
-			ser::deserialize(
-				&mut v,
-				protocol_version,
-				ser::DeserializationMode::default(),
-			)
-			.map_err(From::from)
-		});
-		let iter = prefix_iter.expect("deserialize").into_iter();
-		Box::new(iter)
+		self.iter_impl(OUTPUT_PREFIX)
+	}
+
+	fn archive_iter<'a>(&'a self) -> Box<dyn Iterator<Item = OutputData> + 'a> {
+		self.iter_impl(OUTPUT_ARCHIVE_PREFIX)
 	}
 
 	fn tx_log_iter<'a>(&'a self) -> Box<dyn Iterator<Item = TxLogEntry> + 'a> {
-		let protocol_version = self.db.protocol_version();
-		let prefix_iter = self.db.iter(&[TX_LOG_ENTRY_PREFIX], move |_, mut v| {
-			ser::deserialize(
-				&mut v,
-				protocol_version,
-				ser::DeserializationMode::default(),
-			)
-			.map_err(From::from)
-		});
-		let iter = prefix_iter.expect("deserialize").into_iter();
-		Box::new(iter)
+		self.iter_impl(TX_LOG_ENTRY_PREFIX)
+	}
+
+	fn tx_log_archive_iter<'a>(&'a self) -> Box<dyn Iterator<Item = TxLogEntry> + 'a> {
+		self.iter_impl(TX_ARCHIVE_LOG_ENTRY_PREFIX)
 	}
 
 	fn get_private_context(
@@ -352,17 +414,15 @@ where
 			&mut slate_id.to_vec(),
 			participant_id as u64,
 		);
-		let (blind_xor_key, nonce_xor_key) =
-			private_ctx_xor_keys(&self.keychain(keychain_mask)?, slate_id)?;
+		let masks = private_ctx_masks(&self.keychain(keychain_mask)?, slate_id)?;
 
 		let mut ctx: Context = option_to_not_found(self.db.get_ser(&ctx_key, None), || {
 			format!("Slate id: {:x?}", slate_id.to_vec())
 		})?;
 
-		for i in 0..SECRET_KEY_SIZE {
-			ctx.sec_key.0[i] ^= blind_xor_key[i];
-			ctx.sec_nonce.0[i] ^= nonce_xor_key[i];
-		}
+		let stored_version = ctx.storage_version;
+		masks.apply(&mut ctx, stored_version);
+		ctx.storage_version = CONTEXT_STORAGE_VERSION;
 
 		Ok(ctx)
 	}
@@ -409,11 +469,29 @@ where
 				None => return Ok(None),
 			},
 		};
-		let path = path::Path::new(&self.data_file_dir)
+
+		let path_save = path::Path::new(&self.data_file_dir)
 			.join(TX_SAVE_DIR)
+			.join(filename.clone());
+
+		let path_archive = path::Path::new(&self.data_file_dir)
+			.join(TX_ARCHIVE_DIR)
 			.join(filename);
 
-		match path.to_str() {
+		match path_save.to_str() {
+			Some(s) => {
+				if let Ok(tx) = self.load_stored_tx(s) {
+					return Ok(Some(tx));
+				}
+			}
+			None => {
+				return Err(Error::GenericError(
+					"Unable to build transaction path".to_string(),
+				))?
+			}
+		}
+
+		match path_archive.to_str() {
 			Some(s) => Ok(Some(self.load_stored_tx(s)?)),
 			None => Err(Error::GenericError(
 				"Unable to build transaction path".to_string(),
@@ -422,13 +500,19 @@ where
 	}
 
 	// mwc need to suport extentions mwctx and mwctx because 2.4 version has mwctx, 3.0 mwctx
-	fn get_stored_tx_by_uuid(&self, uuid: &str) -> Result<Transaction, Error> {
+	fn get_stored_tx_by_uuid(&self, uuid: &str, archived: bool) -> Result<Transaction, Error> {
 		let get_stored_tx_by_uuid_ext =
 			|uuid: &str, extention: &str| -> Result<Transaction, Error> {
 				let filename = format!("{}.{}", uuid, extention);
 
+				let dir = if archived {
+					TX_ARCHIVE_DIR
+				} else {
+					TX_SAVE_DIR
+				};
+
 				let path = path::Path::new(&self.data_file_dir)
-					.join(TX_SAVE_DIR)
+					.join(dir)
 					.join(filename);
 
 				let trans = self.load_stored_tx(path.to_str().ok_or(Error::GenericError(
@@ -464,7 +548,7 @@ where
 		keychain_mask: Option<&SecretKey>,
 	) -> Result<Box<dyn WalletOutputBatch<K> + 'a>, Error> {
 		Ok(Box::new(Batch {
-			_store: self,
+			store: self,
 			db: RefCell::new(Some(self.db.batch_write()?)),
 			keychain: Some(self.keychain(keychain_mask)?),
 		}))
@@ -472,7 +556,7 @@ where
 
 	fn batch_no_mask<'a>(&'a mut self) -> Result<Box<dyn WalletOutputBatch<K> + 'a>, Error> {
 		Ok(Box::new(Batch {
-			_store: self,
+			store: self,
 			db: RefCell::new(Some(self.db.batch_write()?)),
 			keychain: None,
 		}))
@@ -492,15 +576,15 @@ where
 
 	fn next_child<'a>(
 		&mut self,
-		keychain_mask: Option<&SecretKey>,
 		parent_key_id: Option<&Identifier>,
 		height: Option<u64>,
 	) -> Result<Identifier, Error> {
 		let parent_key_id = parent_key_id.unwrap_or(&self.parent_key_id).clone();
+		// Locking DB to the read - update - write workflow. Need make it atomic, so no child duplicaiton will be possible
+		let batch = self.db.batch_write()?;
+		let child_db_key = to_key(DERIV_PREFIX, &mut parent_key_id.to_bytes().to_vec());
 		let mut deriv_idx = {
-			let batch = self.db.batch_read()?;
-			let deriv_key = to_key(DERIV_PREFIX, &mut parent_key_id.to_bytes().to_vec());
-			match batch.get_ser(&deriv_key, None)? {
+			match batch.get_ser(&child_db_key, None)? {
 				Some(idx) => idx,
 				None => 0,
 			}
@@ -514,8 +598,7 @@ where
 			return_path.path[3] = ChildNumber::from(hei as u32); //put the height in the last index.
 		}
 		deriv_idx += 1;
-		let mut batch = self.batch(keychain_mask)?;
-		batch.save_child_index(&parent_key_id, deriv_idx)?;
+		batch.put_ser(&child_db_key, &deriv_idx)?;
 		batch.commit()?;
 		Ok(Identifier::from_path(&return_path))
 	}
@@ -580,10 +663,32 @@ where
 	C: NodeClient,
 	K: Keychain,
 {
-	_store: &'a LMDBBackend<'a, C, K>,
+	store: &'a LMDBBackend<'a, C, K>,
 	db: RefCell<Option<store::Batch<'a>>>,
 	/// Keychain
 	keychain: Option<K>,
+}
+
+impl<'a, C, K> Batch<'a, C, K>
+where
+	C: NodeClient,
+	K: Keychain,
+{
+	fn iter_impl<T: Readable + 'static>(&self, prefix: u8) -> Box<dyn Iterator<Item = T>> {
+		let db = self.db.borrow();
+		let db = db.as_ref().unwrap();
+		let protocol_version = db.protocol_version();
+		let prefix_iter = db.iter(&[prefix], move |_, mut v| {
+			ser::deserialize(
+				&mut v,
+				protocol_version,
+				ser::DeserializationMode::default(),
+			)
+			.map_err(From::from)
+		});
+		let iter = prefix_iter.expect("deserialize").into_iter();
+		Box::new(iter)
+	}
 }
 
 #[allow(missing_docs)]
@@ -598,13 +703,11 @@ where
 
 	fn save(&mut self, out: OutputData) -> Result<(), Error> {
 		// Save the output data to the db.
-		{
-			let key = match out.mmr_index {
-				Some(i) => to_key_u64(OUTPUT_PREFIX, &mut out.key_id.to_bytes().to_vec(), i),
-				None => to_key(OUTPUT_PREFIX, &mut out.key_id.to_bytes().to_vec()),
-			};
-			self.db.borrow().as_ref().unwrap().put_ser(&key, &out)?;
-		}
+		let key = match out.mmr_index {
+			Some(i) => to_key_u64(OUTPUT_PREFIX, &mut out.key_id.to_bytes().to_vec(), i),
+			None => to_key(OUTPUT_PREFIX, &mut out.key_id.to_bytes().to_vec()),
+		};
+		self.db.borrow().as_ref().unwrap().put_ser(&key, &out)?;
 
 		Ok(())
 	}
@@ -622,30 +725,39 @@ where
 	}
 
 	fn iter(&self) -> Box<dyn Iterator<Item = OutputData>> {
+		self.iter_impl(OUTPUT_PREFIX)
+	}
+
+	fn archive_output(&mut self, out: &OutputData) -> Result<(), Error> {
+		let mut key = match out.mmr_index {
+			Some(i) => to_key_u64(OUTPUT_PREFIX, out.key_id.to_bytes().to_vec(), i),
+			None => to_key(OUTPUT_PREFIX, out.key_id.to_bytes().to_vec()),
+		};
+
 		let db = self.db.borrow();
 		let db = db.as_ref().unwrap();
-		let protocol_version = db.protocol_version();
-		let prefix_iter = db.iter(&[OUTPUT_PREFIX], move |_, mut v| {
-			ser::deserialize(
-				&mut v,
-				protocol_version,
-				ser::DeserializationMode::default(),
-			)
-			.map_err(From::from)
-		});
-		let iter = prefix_iter.expect("deserialize").into_iter();
-		Box::new(iter)
+
+		db.delete(&key)?;
+
+		key[0] = OUTPUT_ARCHIVE_PREFIX;
+		db.put_ser(&key, &out)?;
+
+		Ok(())
 	}
 
 	fn delete(&mut self, id: &Identifier, mmr_index: &Option<u64>) -> Result<(), Error> {
 		// Delete the output data.
-		{
-			let key = match mmr_index {
-				Some(i) => to_key_u64(OUTPUT_PREFIX, &mut id.to_bytes().to_vec(), *i),
-				None => to_key(OUTPUT_PREFIX, &mut id.to_bytes().to_vec()),
-			};
-			let _ = self.db.borrow().as_ref().unwrap().delete(&key);
-		}
+		let key = match mmr_index {
+			Some(i) => to_key_u64(OUTPUT_PREFIX, &mut id.to_bytes().to_vec(), *i),
+			None => to_key(OUTPUT_PREFIX, &mut id.to_bytes().to_vec()),
+		};
+		let _ = self.db.borrow().as_ref().unwrap().delete(&key);
+
+		let key = match mmr_index {
+			Some(i) => to_key_u64(OUTPUT_ARCHIVE_PREFIX, &mut id.to_bytes().to_vec(), *i),
+			None => to_key(OUTPUT_ARCHIVE_PREFIX, &mut id.to_bytes().to_vec()),
+		};
+		let _ = self.db.borrow().as_ref().unwrap().delete(&key);
 
 		Ok(())
 	}
@@ -671,19 +783,32 @@ where
 	}
 
 	fn tx_log_iter(&self) -> Box<dyn Iterator<Item = TxLogEntry>> {
+		self.iter_impl(TX_LOG_ENTRY_PREFIX)
+	}
+
+	fn tx_log_archive_iter(&self) -> Box<dyn Iterator<Item = TxLogEntry>> {
+		self.iter_impl(TX_ARCHIVE_LOG_ENTRY_PREFIX)
+	}
+
+	/// Move transaction into archive
+	fn archive_transaction(&mut self, tx: &TxLogEntry) -> Result<(), Error> {
+		let mut tx_log_key = to_key_u64(
+			TX_LOG_ENTRY_PREFIX,
+			tx.parent_key_id.to_bytes().to_vec(),
+			tx.id as u64,
+		);
+
 		let db = self.db.borrow();
 		let db = db.as_ref().unwrap();
-		let protocol_version = db.protocol_version();
-		let prefix_iter = db.iter(&[TX_LOG_ENTRY_PREFIX], move |_, mut v| {
-			ser::deserialize(
-				&mut v,
-				protocol_version,
-				ser::DeserializationMode::default(),
-			)
-			.map_err(From::from)
-		});
-		let iter = prefix_iter.expect("deserialize").into_iter();
-		Box::new(iter)
+
+		db.delete(&tx_log_key)?;
+
+		tx_log_key[0] = TX_ARCHIVE_LOG_ENTRY_PREFIX;
+		db.put_ser(&tx_log_key, &tx)?;
+
+		self.store.archive_mwctx_data(tx)?;
+
+		Ok(())
 	}
 
 	fn save_last_confirmed_height(
@@ -838,6 +963,28 @@ where
 		Ok(())
 	}
 
+	fn delete_tx_log_entry(&mut self, tx_id: u32, parent_id: &Identifier) -> Result<(), Error> {
+		let tx_log_key = to_key_u64(
+			TX_LOG_ENTRY_PREFIX,
+			&mut parent_id.to_bytes().to_vec(),
+			tx_id as u64,
+		);
+		let res1 = self.db.borrow().as_ref().unwrap().delete(&tx_log_key);
+
+		let tx_log_key = to_key_u64(
+			TX_ARCHIVE_LOG_ENTRY_PREFIX,
+			&mut parent_id.to_bytes().to_vec(),
+			tx_id as u64,
+		);
+		let res2 = self.db.borrow().as_ref().unwrap().delete(&tx_log_key);
+
+		if res1.is_ok() || res2.is_ok() {
+			Ok(())
+		} else {
+			res1.map_err(|e| e.into())
+		}
+	}
+
 	fn rename_acct_path(
 		&mut self,
 		accounts: Vec<AcctPathMapping>,
@@ -915,13 +1062,11 @@ where
 			&mut slate_id.to_vec(),
 			participant_id as u64,
 		);
-		let (blind_xor_key, nonce_xor_key) = private_ctx_xor_keys(self.keychain(), slate_id)?;
+		let masks = private_ctx_masks(self.keychain(), slate_id)?;
 
 		let mut s_ctx = ctx.clone();
-		for i in 0..SECRET_KEY_SIZE {
-			s_ctx.sec_key.0[i] ^= blind_xor_key[i];
-			s_ctx.sec_nonce.0[i] ^= nonce_xor_key[i];
-		}
+		s_ctx.storage_version = CONTEXT_STORAGE_VERSION;
+		masks.apply(&mut s_ctx, CONTEXT_STORAGE_VERSION);
 
 		self.db
 			.borrow()
@@ -929,6 +1074,42 @@ where
 			.unwrap()
 			.put_ser(&ctx_key, &s_ctx)?;
 		Ok(())
+	}
+
+	fn upgrade_private_contexts(&mut self) -> Result<usize, Error> {
+		let legacy: Vec<(Vec<u8>, Context)> = {
+			let db = self.db.borrow();
+			let db = db.as_ref().unwrap();
+			let protocol_version = db.protocol_version();
+			let prefix = to_key(PRIVATE_TX_CONTEXT_PREFIX, &[]);
+			db.iter(&prefix, move |k, mut v| {
+				let ctx: Context = ser::deserialize(
+					&mut v,
+					protocol_version,
+					ser::DeserializationMode::default(),
+				)?;
+				Ok((k.to_vec(), ctx))
+			})?
+			.filter(|(_, ctx)| ctx.storage_version < CONTEXT_STORAGE_VERSION)
+			.collect()
+		};
+		let mut count = 0;
+		for (key, mut ctx) in legacy {
+			// Keys are the prefix byte, a separator byte, the slate id and a
+			// u64 participant id (store::to_key_u64).
+			if key.len() < 10 {
+				continue;
+			}
+			let slate_id = key[2..key.len() - 8].to_vec();
+			let masks = private_ctx_masks(self.keychain(), &slate_id)?;
+			let stored_version = ctx.storage_version;
+			masks.apply(&mut ctx, stored_version);
+			ctx.storage_version = CONTEXT_STORAGE_VERSION;
+			masks.apply(&mut ctx, CONTEXT_STORAGE_VERSION);
+			self.db.borrow().as_ref().unwrap().put_ser(&key, &ctx)?;
+			count += 1;
+		}
+		Ok(count)
 	}
 
 	fn delete_private_context(
@@ -949,12 +1130,33 @@ where
 			.map_err(|e| e.into())
 	}
 
+	fn private_context_iter(&self) -> Box<dyn Iterator<Item = (Vec<u8>, Context)>> {
+		let db = self.db.borrow();
+		let db = db.as_ref().unwrap();
+		let protocol_version = db.protocol_version();
+		let prefix_iter = db.iter(&[PRIVATE_TX_CONTEXT_PREFIX], move |ctx_key, mut v| {
+			let prefix_len = 2;
+			let slate_id_len = ctx_key.len() - prefix_len - 8;
+			let slate_id = ctx_key[prefix_len..prefix_len + slate_id_len].to_vec();
+
+			let context = ser::deserialize(
+				&mut v,
+				protocol_version,
+				ser::DeserializationMode::default(),
+			)?;
+			Ok((slate_id, context))
+		});
+		let iter = prefix_iter.expect("deserialize").into_iter();
+		Box::new(iter)
+	}
+
 	fn commit(&self) -> Result<(), Error> {
 		let db = self.db.replace(None);
 		db.unwrap().commit()?;
 		Ok(())
 	}
 
+	#[cfg(feature = "libp2p")]
 	fn save_integrity_context(
 		&mut self,
 		slate_id: &[u8],
@@ -976,6 +1178,7 @@ where
 		Ok(())
 	}
 
+	#[cfg(feature = "libp2p")]
 	fn load_integrity_context(&mut self, slate_id: &[u8]) -> Result<IntegrityContext, Error> {
 		let ctx_key = to_key(INTEGRITY_CONTEXT_PREFIX, &mut slate_id.to_vec());
 		let (blind_xor_key, _nonce_xor_key) = private_ctx_xor_keys(self.keychain(), slate_id)?;
@@ -990,5 +1193,175 @@ where
 		}
 
 		Ok(ctx)
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::core::global;
+	use crate::node_clients::HTTPNodeClient;
+	use uuid::Uuid;
+
+	struct TempDir(std::path::PathBuf);
+
+	impl TempDir {
+		fn new(name: &str) -> TempDir {
+			let mut p = std::env::temp_dir();
+			p.push(format!(
+				"{}-{}-{}",
+				name,
+				std::process::id(),
+				Uuid::new_v4()
+			));
+			fs::create_dir_all(&p).unwrap();
+			TempDir(p)
+		}
+	}
+
+	impl Drop for TempDir {
+		fn drop(&mut self) {
+			let _ = fs::remove_dir_all(&self.0);
+		}
+	}
+
+	type Backend = LMDBBackend<'static, HTTPNodeClient, ExtKeychain>;
+
+	fn open_wallet(dir: &TempDir) -> Backend {
+		global::set_local_chain_type(global::ChainTypes::AutomatedTesting);
+		// Nothing in these tests contacts the node.
+		let client = HTTPNodeClient::new(vec!["http://127.0.0.1:1".to_owned()], None).unwrap();
+		let mut w = LMDBBackend::new(dir.0.to_str().unwrap(), client).unwrap();
+		let k = ExtKeychain::from_random_seed(true).unwrap();
+		w.set_keychain(Box::new(k), false, false).unwrap();
+		w
+	}
+
+	/// A context whose four secret fields all differ.
+	fn test_context(w: &Backend) -> Context {
+		let k = w.keychain(None).unwrap();
+		let secp = k.secp();
+		let mut ctx = Context::new(
+			secp,
+			&ExtKeychain::root_key_id(),
+			false,
+			true,
+			0,
+			0,
+			0,
+			None,
+			0,
+			0,
+			None,
+			true,
+		);
+		ctx.initial_sec_key = SecretKey::new(secp, &mut thread_rng());
+		ctx.initial_sec_nonce = SecretKey::new(secp, &mut thread_rng());
+		ctx
+	}
+
+	fn ctx_key(slate_id: &Uuid) -> Vec<u8> {
+		to_key_u64(
+			PRIVATE_TX_CONTEXT_PREFIX,
+			&mut slate_id.as_bytes().to_vec(),
+			0,
+		)
+	}
+
+	fn stored(w: &Backend, slate_id: &Uuid) -> Context {
+		w.db.get_ser(&ctx_key(slate_id), None).unwrap().unwrap()
+	}
+
+	fn assert_secrets_eq(a: &Context, b: &Context) {
+		assert_eq!(a.sec_key, b.sec_key);
+		assert_eq!(a.sec_nonce, b.sec_nonce);
+		assert_eq!(a.initial_sec_key, b.initial_sec_key);
+		assert_eq!(a.initial_sec_nonce, b.initial_sec_nonce);
+	}
+
+	fn assert_no_secret_stored_in_clear(stored: &Context, ctx: &Context) {
+		for secret in &[
+			&ctx.sec_key,
+			&ctx.sec_nonce,
+			&ctx.initial_sec_key,
+			&ctx.initial_sec_nonce,
+		] {
+			for field in &[
+				&stored.sec_key,
+				&stored.sec_nonce,
+				&stored.initial_sec_key,
+				&stored.initial_sec_nonce,
+			] {
+				assert_ne!(*secret, *field);
+			}
+		}
+	}
+
+	#[test]
+	fn stored_context_has_no_secret_in_clear() {
+		let dir = TempDir::new("mwc-ctx-storage");
+		let mut w = open_wallet(&dir);
+		let ctx = test_context(&w);
+		let slate_id = Uuid::new_v4();
+		{
+			let mut batch = w.batch(None).unwrap();
+			batch
+				.save_private_context(slate_id.as_bytes(), 0, &ctx)
+				.unwrap();
+			batch.commit().unwrap();
+		}
+
+		let raw = stored(&w, &slate_id);
+		assert_eq!(raw.storage_version, CONTEXT_STORAGE_VERSION);
+		assert_no_secret_stored_in_clear(&raw, &ctx);
+
+		let loaded = w.get_private_context(None, slate_id.as_bytes(), 0).unwrap();
+		assert_secrets_eq(&loaded, &ctx);
+	}
+
+	#[test]
+	fn version_0_context_loads_and_upgrades() {
+		let dir = TempDir::new("mwc-ctx-upgrade");
+		let mut w = open_wallet(&dir);
+		let ctx = test_context(&w);
+		let slate_id = Uuid::new_v4();
+
+		// Write the record the way versions before the storage_version field
+		// did: only sec_key and sec_nonce masked, and no version field.
+		let masks = private_ctx_masks(&w.keychain(None).unwrap(), slate_id.as_bytes()).unwrap();
+		let mut legacy = ctx.clone();
+		masks.apply(&mut legacy, 0);
+		let mut json = serde_json::to_value(&legacy).unwrap();
+		json.as_object_mut().unwrap().remove("storage_version");
+		let legacy: Context = serde_json::from_value(json).unwrap();
+		assert_eq!(legacy.storage_version, 0);
+		{
+			let b = w.db.batch_write().unwrap();
+			b.put_ser(&ctx_key(&slate_id), &legacy).unwrap();
+			b.commit().unwrap();
+		}
+
+		let loaded = w.get_private_context(None, slate_id.as_bytes(), 0).unwrap();
+		assert_secrets_eq(&loaded, &ctx);
+
+		let upgraded = {
+			let mut batch = w.batch(None).unwrap();
+			let n = batch.upgrade_private_contexts().unwrap();
+			batch.commit().unwrap();
+			n
+		};
+		assert_eq!(upgraded, 1);
+
+		let raw = stored(&w, &slate_id);
+		assert_eq!(raw.storage_version, CONTEXT_STORAGE_VERSION);
+		assert_no_secret_stored_in_clear(&raw, &ctx);
+		let loaded = w.get_private_context(None, slate_id.as_bytes(), 0).unwrap();
+		assert_secrets_eq(&loaded, &ctx);
+
+		let again = {
+			let mut batch = w.batch(None).unwrap();
+			batch.upgrade_private_contexts().unwrap()
+		};
+		assert_eq!(again, 0);
 	}
 }

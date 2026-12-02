@@ -170,6 +170,10 @@ pub enum Error {
 	#[error("Transaction {0} has been cancelled")]
 	TransactionWasCancelled(String),
 
+	/// Transaction has been cancelled
+	#[error("Transaction {0} has been cancelled, expired or already finalized")]
+	TransactionWasFinalizedOrCancelled(String),
+
 	/// Attempt to repost a transaction that's not completed and stored
 	#[error("Transaction building not completed: {0}")]
 	TransactionBuildingNotCompleted(u32),
@@ -303,9 +307,9 @@ pub enum Error {
 	#[error("Unable to parse address {0}")]
 	ProofableAddressParsingError(String),
 
-	/// Tx Proof error
-	#[error("Tx Proof error, {0}")]
-	TxProofGenericError(String),
+	/// Proof verify error
+	#[error("Tx Proof is invalid, {0}")]
+	TxProofVerify(String),
 
 	/// Unable to verify signature for the proof
 	#[error("Tx Proof unable to verify signature, {0}")]
@@ -362,6 +366,10 @@ pub enum Error {
 	/// Invalid ownership proof
 	#[error("Invalid ownership proof: {0}")]
 	InvalidOwnershipProof(String),
+
+	/// Invalid network
+	#[error("command 'faucet_request' works only with a floonet. Please restart your wallet with --floonet parameter.")]
+	FaucetRequestInvalidNetwork,
 }
 
 impl From<io::Error> for Error {

@@ -21,7 +21,9 @@ extern crate mwc_wallet_libwallet as libwallet;
 
 use self::libwallet::{InitTxArgs, Slate};
 use impls::test_framework::{self, LocalWalletClient};
+use std::ops::DerefMut;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
@@ -29,11 +31,14 @@ use std::time::Duration;
 mod common;
 use common::{clean_output_dir, create_wallet_proxy, setup};
 use mwc_wallet_util::mwc_core::consensus::calc_mwc_block_reward;
+use mwc_wallet_util::mwc_core::core::Transaction;
+use mwc_wallet_util::mwc_util::Mutex;
 
 /// self send impl
-fn late_lock_test_impl(test_dir: &'static str) -> Result<(), libwallet::Error> {
+fn late_lock_test_impl(test_dir: &str) -> Result<(), libwallet::Error> {
 	// Create a new proxy to simulate server and wallet responses
-	let mut wallet_proxy = create_wallet_proxy(test_dir);
+	let tx_pool: Arc<Mutex<Vec<Transaction>>> = Arc::new(Mutex::new(Vec::new()));
+	let mut wallet_proxy = create_wallet_proxy(test_dir.into(), tx_pool.clone());
 	let chain = wallet_proxy.chain.clone();
 	let stopper = wallet_proxy.running.clone();
 
@@ -93,7 +98,14 @@ fn late_lock_test_impl(test_dir: &'static str) -> Result<(), libwallet::Error> {
 		w.set_parent_key_id_by_name("account1")?;
 	}
 
-	test_framework::award_blocks_to_wallet(&chain, wallet_mining.clone(), mask1, 10, false)?;
+	test_framework::award_blocks_to_wallet(
+		&chain,
+		wallet_mining.clone(),
+		mask1,
+		10,
+		false,
+		tx_pool.lock().deref_mut(),
+	)?;
 
 	// update/test contents of both accounts
 	wallet::controller::owner_single_use(Some(wallet_mining.clone()), mask1, None, |api, m| {
@@ -127,7 +139,7 @@ fn late_lock_test_impl(test_dir: &'static str) -> Result<(), libwallet::Error> {
 				late_lock: Some(true),
 				..Default::default()
 			};
-			let slate_i = sender_api.init_send_tx(m, &args, 1)?;
+			let slate_i = sender_api.init_send_tx(m, &None, &args, 1)?;
 			println!("S1 SLATE: {:?}", slate_i);
 			slate = client1.send_tx_slate_direct("wallet2", &slate_i)?;
 			println!("S2 SLATE: {:?}", slate);
@@ -153,7 +165,7 @@ fn late_lock_test_impl(test_dir: &'static str) -> Result<(), libwallet::Error> {
 			// Note we don't call `tx_lock_outputs` on the sender side here,
 			// as the outputs will only be locked during finalization
 
-			slate = sender_api.finalize_tx(m, &slate)?;
+			slate = sender_api.finalize_tx(m, &None, &slate)?;
 			println!("S3 SLATE: {:?}", slate);
 
 			// Now one input should be locked
@@ -182,7 +194,14 @@ fn late_lock_test_impl(test_dir: &'static str) -> Result<(), libwallet::Error> {
 	)
 	.unwrap();
 
-	test_framework::award_blocks_to_wallet(&chain, wallet_mining.clone(), mask1, 3, false)?;
+	test_framework::award_blocks_to_wallet(
+		&chain,
+		wallet_mining.clone(),
+		mask1,
+		4,
+		false,
+		tx_pool.lock().deref_mut(),
+	)?;
 
 	// update/test contents of both accounts
 	wallet::controller::owner_single_use(Some(wallet_mining.clone()), mask1, None, |api, m| {
